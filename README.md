@@ -12,10 +12,10 @@ Requires mise 2026.11+ and Python 3.10+.
 
 ~~~sh
 mise use -g \
-  --tool-option url=https://raw.githubusercontent.com/sphr2k/browser-bridge/v0.2.0/bin/browser-bridge \
+  --tool-option url=https://raw.githubusercontent.com/sphr2k/browser-bridge/v0.3.0/bin/browser-bridge \
   --tool-option bin=browser-bridge \
-  --tool-option checksum=sha256:1d104ae3cde66b697316fe97652f84337671ee285b3290985d7b4d2539030fb5 \
-  http:browser-bridge@0.2.0
+  --tool-option checksum=sha256:622dee372e8f4d3276ca1d92f85578477eac06a867d959ea2b492325d4fe753c \
+  http:browser-bridge@0.3.0
 
 mise exec -- browser-bridge --version
 ~~~
