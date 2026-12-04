@@ -35,6 +35,8 @@ class ValidationTests(unittest.TestCase):
             ("open", "file:///Users/somebody/%0Acommand"),
             ("open", "ssh://host"),
             ("reveal", "https://github.com"),
+            ("code", "https://github.com"),
+            ("code", "--install-extension"),
             ("exec", "/usr/bin/id"),
             ("open", "a" * 8193),
         ]
@@ -85,6 +87,16 @@ class SocketTests(unittest.TestCase):
         response, run = self.invoke_host({"action": "reveal", "target": "file:///Users/person/a%20b.txt"})
         self.assertEqual(response, b"OK\n")
         self.assertEqual(run.call_args.args[0], ["/usr/bin/open", "-R", "/Users/person/a b.txt"])
+
+    def test_vscode_path(self):
+        target = "/Users/person/My Project"
+        response, run = self.invoke_host({"action": "code", "target": target})
+        self.assertEqual(response, b"OK\n")
+        self.assertEqual(run.call_args.args[0], ["/usr/bin/open", "-b", "com.microsoft.VSCode", target])
+
+    def test_code_defaults_to_current_directory(self):
+        with patch.dict(bridge["main"].__globals__, {"send_request": lambda *args: args}):
+            self.assertEqual(bridge["main"](["code"]), ("code", ".", bridge["DEFAULT_GUEST_SOCKET"]))
 
     def test_invalid_action_never_executes(self):
         response, run = self.invoke_host({"action": "shell", "target": "https://example.org"})

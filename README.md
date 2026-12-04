@@ -134,11 +134,41 @@ xdg-open /Users/you/projects
 
 File paths are interpreted on the **macOS host**, not on Linux. A Linux-only path (for example /home/user/repo) cannot be opened in Finder unless it is also accessible on macOS under the provided path. open launches files in their default macOS app (directories in Finder); reveal selects them in Finder.
 
+## VS Code on the macOS host
+
+Run the updated bridge on both the macOS host and the Lima guest. VS Code
+Stable must be installed on macOS. The host opens it by bundle identifier, so
+the VS Code shell command does not need to be installed on macOS.
+
+From a source checkout, put its `bin` directory on the Lima shell's PATH to
+enable the bundled `code` command:
+
+```sh
+export PATH="/path/to/browser-bridge/bin:$PATH"
+cd /Users/you/projects
+code .
+code "/Users/you/projects/My Project/README.md"
+```
+
+With a mise installation that includes the `code` subcommand, you can invoke
+`mise exec -- browser-bridge code .` or create an executable
+`~/.local/bin/code` with these contents:
+
+```sh
+#!/bin/sh
+exec mise exec -- browser-bridge code "$@"
+```
+
+`code` accepts one file or directory and defaults to the current directory.
+Relative paths are resolved in Lima and must be accessible under the same
+absolute path on macOS.
+
 ## CLI reference
 
 ~~~text
 browser-bridge open URL_OR_HOST_PATH [--socket GUEST_SOCKET]
 browser-bridge reveal HOST_PATH [--socket GUEST_SOCKET]
+browser-bridge code [HOST_PATH] [--socket GUEST_SOCKET]
 browser-bridge serve [--socket HOST_SOCKET]   # macOS only
 browser-bridge URL_OR_HOST_PATH              # BROWSER / xdg-open compatible
 browser-bridge --version
@@ -146,7 +176,7 @@ browser-bridge --version
 
 ## Security
 
-No network listener. The host service runs as the macOS user with a private 0600 Unix socket, accepts only open and reveal with HTTP(S) URLs or absolute host paths, and invokes /usr/bin/open without a shell. A trusted guest with access to the socket can still ask the host to open local files or applications; do not expose the socket to untrusted workloads. The tool does not transfer files.
+No network listener. The host service runs as the macOS user with a private 0600 Unix socket, accepts open with HTTP(S) URLs or absolute host paths, and reveal and code with absolute host paths, and invokes /usr/bin/open without a shell. A trusted guest with access to the socket can still ask the host to open local files or applications; do not expose the socket to untrusted workloads. The tool does not transfer files.
 
 ## Development
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Open browser URLs and Finder paths on the macOS host from a Lima Linux guest."""
+"""Open browser URLs and paths in Finder or VS Code on the macOS host from a Lima Linux guest."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ VERSION = "0.2.0"
 MAX_MESSAGE_BYTES = 16384
 DEFAULT_HOST_SOCKET = Path.home() / ".lima" / "browser-bridge.sock"
 DEFAULT_GUEST_SOCKET = Path.home() / ".lima-browser-bridge.sock"
-ACTIONS = {"open", "reveal"}
+ACTIONS = {"open", "reveal", "code"}
 
 
 def path_from_target(value: str) -> str | None:
@@ -66,7 +66,8 @@ def normalize_target(target: str) -> str:
 def send_request(action: str, target: str, socket_path: Path = DEFAULT_GUEST_SOCKET) -> int:
     target = normalize_target(target)
     if not valid_target(action, target):
-        print("browser-bridge: expected an HTTP(S) URL or absolute file path", file=sys.stderr)
+        expected = "an HTTP(S) URL or absolute file path" if action == "open" else "an absolute file path"
+        print(f"browser-bridge: expected {expected}", file=sys.stderr)
         return 2
 
     request = (json.dumps({"action": action, "target": target}, ensure_ascii=False) + "\n").encode()
@@ -112,8 +113,12 @@ def handle_connection(conn: socket.socket) -> None:
                 if path is None:
                     conn.sendall(b"ERR invalid path\n")
                     return
-                # Opening a directory uses Finder. Revealing selects the file in Finder.
-                argv = ["/usr/bin/open", "-R", path] if action == "reveal" else ["/usr/bin/open", path]
+                argv = ["/usr/bin/open"]
+                if action == "code":
+                    argv.extend(["-b", "com.microsoft.VSCode"])
+                elif action == "reveal":
+                    argv.append("-R")
+                argv.append(path)
             subprocess.run(argv, check=True, timeout=10, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL)
             conn.sendall(b"OK\n")
@@ -181,7 +186,7 @@ def serve(socket_path: Path = DEFAULT_HOST_SOCKET) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     parser = argparse.ArgumentParser(prog="browser-bridge",
-        description="Open browser URLs and Finder paths on a macOS host through a Lima Unix socket.")
+        description="Open browser URLs and paths in Finder or VS Code on a macOS host through a Lima Unix socket.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     subcommands = parser.add_subparsers(dest="command")
     open_parser = subcommands.add_parser("open", help="Open URL or host-visible file/directory")
@@ -190,16 +195,19 @@ def main(argv: list[str] | None = None) -> int:
     reveal_parser = subcommands.add_parser("reveal", help="Reveal host-visible file in macOS Finder")
     reveal_parser.add_argument("target")
     reveal_parser.add_argument("--socket", type=Path, default=DEFAULT_GUEST_SOCKET)
+    code_parser = subcommands.add_parser("code", help="Open host-visible file or directory in VS Code")
+    code_parser.add_argument("target", nargs="?", default=".")
+    code_parser.add_argument("--socket", type=Path, default=DEFAULT_GUEST_SOCKET)
     serve_parser = subcommands.add_parser("serve", help="Run macOS-only socket listener")
     serve_parser.add_argument("--socket", type=Path, default=DEFAULT_HOST_SOCKET)
 
     # Same executable can be symlinked as xdg-open or used via BROWSER.
-    if len(args) == 1 and not args[0].startswith("-") and args[0] not in ("open", "reveal", "serve"):
+    if len(args) == 1 and not args[0].startswith("-") and args[0] not in subcommands.choices:
         return send_request("open", args[0])
     if len(args) == 2 and args[0] == "--":
         return send_request("open", args[1])
     options = parser.parse_args(args)
-    if options.command in ("open", "reveal"):
+    if options.command in ACTIONS:
         return send_request(options.command, options.target, options.socket)
     if options.command == "serve":
         if sys.platform != "darwin":
