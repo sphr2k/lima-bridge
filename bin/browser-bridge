@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Open browser URLs and paths in Finder or VS Code on the macOS host from a Lima Linux guest."""
+"""Open URLs, paths and keychain secrets on the macOS host from a Lima Linux guest."""
 
 from __future__ import annotations
 
 import argparse
+import collections
 import errno
+import getpass
 import json
 import os
 import re
@@ -16,11 +18,85 @@ import subprocess
 import sys
 from urllib.parse import unquote, urlsplit
 
-VERSION = "0.3.0"
-MAX_MESSAGE_BYTES = 16384
+VERSION = "0.4.0"
+MAX_MESSAGE_BYTES = 65536
+MAX_SECRET_BYTES = 8192
+SECRET_TIMEOUT = 30
 DEFAULT_HOST_SOCKET = Path.home() / ".lima" / "browser-bridge.sock"
 DEFAULT_GUEST_SOCKET = Path.home() / ".lima-browser-bridge.sock"
+DEFAULT_KEYCHAIN = Path.home() / "Library" / "Keychains" / "lima.keychain-db"
+DEFAULT_SECRET_ACCOUNT = "lima"
+DEFAULT_KEYRING_DIR = Path.home() / ".local" / "share" / "browser-bridge"
 ACTIONS = {"open", "reveal", "code"}
+SECRET_ACTIONS = {"secret-get", "secret-set", "secret-delete"}
+EXIT_NOT_FOUND = 3
+SECURITY = "/usr/bin/security"
+PROTECTED_KEYCHAINS = {"login.keychain", "login.keychain-db", "system.keychain", "system.keychain-db"}
+SECRET_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-z0-9._-]*)*")
+SECRET_ACCOUNT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._@+-]{0,127}")
+SECRET_PREFIX_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._/-]{0,127}")
+
+SecretConfig = collections.namedtuple("SecretConfig", ["keychain", "prefix", "read_only"])
+
+# Written to the guest by "browser-bridge keyring install"; keeps this single file the only artifact.
+KEYRING_BACKEND_SOURCE = r'''"""keyring backend that stores secrets in the macOS keychain through browser-bridge."""
+import os
+import shutil
+import subprocess
+
+from keyring.backend import KeyringBackend
+from keyring.errors import KeyringError, PasswordDeleteError, PasswordSetError
+
+NOT_FOUND = 3
+
+
+def _command():
+    explicit = os.environ.get("BROWSER_BRIDGE_BIN")
+    if explicit:
+        return [explicit]
+    found = shutil.which("browser-bridge")
+    if found:
+        return [found]
+    return ["mise", "exec", "--", "browser-bridge"]
+
+
+def _run(args, data=None):
+    try:
+        return subprocess.run(_command() + ["secret"] + args, input=data, timeout=60,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise KeyringError("browser-bridge unavailable: %s" % exc) from exc
+
+
+def _message(result):
+    return result.stderr.decode("utf-8", "replace").strip() or "browser-bridge failed"
+
+
+class BridgeKeyring(KeyringBackend):
+    """macOS keychain on the Lima host, reached through browser-bridge."""
+
+    priority = 10
+
+    def get_password(self, service, username):
+        result = _run(["get", "--no-newline", service, username])
+        if result.returncode == NOT_FOUND:
+            return None
+        if result.returncode != 0:
+            raise KeyringError(_message(result))
+        return result.stdout.decode("utf-8")
+
+    def set_password(self, service, username, password):
+        result = _run(["set", service, username], password.encode("utf-8"))
+        if result.returncode != 0:
+            raise PasswordSetError(_message(result))
+
+    def delete_password(self, service, username):
+        result = _run(["delete", service, username])
+        if result.returncode == NOT_FOUND:
+            raise PasswordDeleteError("secret not found")
+        if result.returncode != 0:
+            raise PasswordDeleteError(_message(result))
+'''
 
 
 def path_from_target(value: str) -> str | None:
@@ -63,6 +139,54 @@ def normalize_target(target: str) -> str:
     return os.path.abspath(os.path.expanduser(target))
 
 
+def valid_secret_service(value: object) -> bool:
+    return isinstance(value, str) and len(value) <= 256 and SECRET_NAME_RE.fullmatch(value) is not None
+
+
+def valid_secret_account(value: object) -> bool:
+    return isinstance(value, str) and SECRET_ACCOUNT_RE.fullmatch(value) is not None
+
+
+def valid_secret_value(value: object) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        if len(value.encode("utf-8")) > MAX_SECRET_BYTES:
+            return False
+    except UnicodeError:
+        return False
+    return not any(char in value for char in "\x00\n\r")
+
+
+def make_secret_config(keychain: str | os.PathLike | None, prefix: str = "", read_only: bool = False) -> SecretConfig | None:
+    """Validate host secret settings. None means secrets are disabled."""
+    if not keychain:
+        return None
+    if prefix and SECRET_PREFIX_RE.fullmatch(prefix) is None:
+        raise RuntimeError(f"invalid secret prefix: {prefix!r}")
+    path = os.path.abspath(os.path.expanduser(os.fspath(keychain)))
+    if any(ord(char) < 32 or ord(char) == 127 for char in path):
+        raise RuntimeError("invalid keychain path")
+    if os.path.basename(os.path.realpath(path)).lower() in PROTECTED_KEYCHAINS and not prefix:
+        raise RuntimeError("refusing to expose the login or system keychain without --secret-prefix")
+    return SecretConfig(Path(path), prefix, bool(read_only))
+
+
+def exchange(payload: dict, socket_path: Path, timeout: float = 8, limit: int = 256) -> bytes | None:
+    """Send one JSON line and return the reply line, or None if the host is unreachable."""
+    request = (json.dumps(payload, ensure_ascii=False) + "\n").encode()
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(timeout)
+            conn.connect(str(socket_path))
+            conn.sendall(request)
+            with conn.makefile("rb") as stream:
+                return stream.readline(limit)
+    except OSError as exc:
+        print(f"browser-bridge: cannot reach host socket {socket_path}: {exc}", file=sys.stderr)
+        return None
+
+
 def send_request(action: str, target: str, socket_path: Path = DEFAULT_GUEST_SOCKET) -> int:
     target = normalize_target(target)
     if not valid_target(action, target):
@@ -70,25 +194,157 @@ def send_request(action: str, target: str, socket_path: Path = DEFAULT_GUEST_SOC
         print(f"browser-bridge: expected {expected}", file=sys.stderr)
         return 2
 
-    request = (json.dumps({"action": action, "target": target}, ensure_ascii=False) + "\n").encode()
+    reply = exchange({"action": action, "target": target}, socket_path)
+    if reply is None:
+        return 1
+    if reply == b"OK\n":
+        return 0
+    print("browser-bridge: " + (reply.decode("utf-8", "replace").strip() or "empty response"), file=sys.stderr)
+    return 1
+
+
+def secret_request(action: str, service: str, account: str, socket_path: Path = DEFAULT_GUEST_SOCKET,
+                   value: str | None = None) -> tuple[int, str | None]:
+    """Return (exit code, secret value). The value is only set for a successful secret-get."""
+    if not valid_secret_service(service):
+        print("browser-bridge: invalid secret name (letters, digits, . _ - and / between parts)", file=sys.stderr)
+        return 2, None
+    if not valid_secret_account(account):
+        print("browser-bridge: invalid account name", file=sys.stderr)
+        return 2, None
+    payload = {"action": action, "service": service, "account": account}
+    if value is not None:
+        payload["value"] = value
+    reply = exchange(payload, socket_path, timeout=SECRET_TIMEOUT + 5, limit=6 * MAX_SECRET_BYTES + 256)
+    if reply is None:
+        return 1, None
+    if reply == b"OK\n" and action != "secret-get":
+        return 0, None
+    if reply.startswith(b"OK ") and action == "secret-get":
+        try:
+            secret = json.loads(reply[3:])
+        except ValueError:
+            secret = None
+        if isinstance(secret, str):
+            return 0, secret
+        print("browser-bridge: malformed reply", file=sys.stderr)
+        return 1, None
+    text = reply.decode("utf-8", "replace").strip() or "empty response"
+    print("browser-bridge: " + text, file=sys.stderr)
+    return (EXIT_NOT_FOUND if text == "ERR secret not found" else 1), None
+
+
+def read_secret_input(service: str, account: str) -> str | None:
+    if sys.stdin.isatty():
+        return getpass.getpass(f"Secret for {service} ({account}): ")
+    data = sys.stdin.buffer.read(MAX_SECRET_BYTES + 2)
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-            conn.settimeout(8)
-            conn.connect(str(socket_path))
-            conn.sendall(request)
-            with conn.makefile("rb") as stream:
-                reply = stream.readline(256)
-        if reply == b"OK\n":
-            return 0
-        print("browser-bridge: " + (reply.decode("utf-8", "replace").strip() or "empty response"),
-              file=sys.stderr)
-        return 1
-    except OSError as exc:
-        print(f"browser-bridge: cannot reach host socket {socket_path}: {exc}", file=sys.stderr)
-        return 1
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return text[:-1] if text.endswith("\n") else text
 
 
-def handle_connection(conn: socket.socket) -> None:
+def install_keyring(directory: Path = DEFAULT_KEYRING_DIR, force: bool = False) -> int:
+    directory = Path(os.path.abspath(os.path.expanduser(os.fspath(directory))))
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "browser_bridge_keyring.py").write_text(KEYRING_BACKEND_SOURCE, encoding="utf-8")
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    config = config_home / "python_keyring" / "keyringrc.cfg"
+    wanted = ("[backend]\ndefault-keyring=browser_bridge_keyring.BridgeKeyring\n"
+              f"keyring-path={str(directory).replace('%', '%%')}\n")
+    if config.exists() and config.read_text(encoding="utf-8") != wanted and not force:
+        print(f"browser-bridge: backend written to {directory}, but {config} already exists; "
+              "merge its [backend] section by hand or re-run with --force", file=sys.stderr)
+        return 1
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(wanted, encoding="utf-8")
+    print(f"browser-bridge: keyring backend installed in {directory}; configured {config}")
+    return 0
+
+
+def security_quote(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def keychain_read(config: SecretConfig, service: str, account: str) -> tuple[str | None, bytes | None]:
+    """Return (value, None) or (None, error reply)."""
+    argv = [SECURITY, "find-generic-password", "-s", service, "-a", account, "-w", str(config.keychain)]
+    try:
+        result = subprocess.run(argv, timeout=SECRET_TIMEOUT, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"browser-bridge: keychain lookup failed: {exc}", file=sys.stderr, flush=True)
+        return None, b"ERR secret lookup failed\n"
+    if result.returncode == 44:
+        return None, b"ERR secret not found\n"
+    if result.returncode != 0:
+        print(f"browser-bridge: security exited with {result.returncode} (keychain locked or missing?)",
+              file=sys.stderr, flush=True)
+        return None, b"ERR secret lookup failed\n"
+    output = result.stdout
+    if len(output) > MAX_SECRET_BYTES + 1:
+        return None, b"ERR secret too large\n"
+    if output.endswith(b"\n"):
+        output = output[:-1]
+    try:
+        return output.decode("utf-8"), None
+    except UnicodeDecodeError:
+        return None, b"ERR secret is not valid UTF-8\n"
+
+
+def keychain_write(config: SecretConfig, service: str, account: str, value: str) -> bytes:
+    # The secret travels over stdin of "security -i" so it never shows up in a process list.
+    command = " ".join([
+        "add-generic-password", "-U", "-s", security_quote(service), "-a", security_quote(account),
+        "-T", SECURITY, "-w", security_quote(value), security_quote(str(config.keychain)),
+    ]) + "\n"
+    try:
+        subprocess.run([SECURITY, "-i"], input=command.encode("utf-8"), timeout=SECRET_TIMEOUT,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"browser-bridge: keychain write failed: {exc}", file=sys.stderr, flush=True)
+        return b"ERR secret store failed\n"
+    stored, error = keychain_read(config, service, account)  # interactive mode hides failures: verify
+    if error is not None or stored != value:
+        return b"ERR secret store failed\n"
+    return b"OK\n"
+
+
+def keychain_delete(config: SecretConfig, service: str, account: str) -> bytes:
+    argv = [SECURITY, "delete-generic-password", "-s", service, "-a", account, str(config.keychain)]
+    try:
+        result = subprocess.run(argv, timeout=SECRET_TIMEOUT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"browser-bridge: keychain delete failed: {exc}", file=sys.stderr, flush=True)
+        return b"ERR secret delete failed\n"
+    if result.returncode == 44:
+        return b"ERR secret not found\n"
+    return b"OK\n" if result.returncode == 0 else b"ERR secret delete failed\n"
+
+
+def handle_secret(config: SecretConfig | None, action: str, message: dict) -> bytes:
+    if config is None:
+        return b"ERR secrets not enabled\n"
+    service, account = message.get("service"), message.get("account")
+    if not valid_secret_service(service) or not valid_secret_account(account):
+        return b"ERR invalid secret name\n"
+    full_service = config.prefix + service
+    if action == "secret-get":
+        value, error = keychain_read(config, full_service, account)
+        if error is not None:
+            return error
+        return b"OK " + json.dumps(value, ensure_ascii=False).encode("utf-8") + b"\n"
+    if config.read_only:
+        return b"ERR secrets are read-only\n"
+    if action == "secret-set":
+        value = message.get("value")
+        if not valid_secret_value(value):
+            return b"ERR invalid secret value\n"
+        return keychain_write(config, full_service, account, value)
+    return keychain_delete(config, full_service, account)
+
+
+def handle_connection(conn: socket.socket, secrets: SecretConfig | None = None) -> None:
     with conn:
         conn.settimeout(6)
         try:
@@ -102,6 +358,9 @@ def handle_connection(conn: socket.socket) -> None:
                 conn.sendall(b"ERR invalid request\n")
                 return
             action, target = message.get("action"), message.get("target")
+            if isinstance(action, str) and action in SECRET_ACTIONS:
+                conn.sendall(handle_secret(secrets, action, message))
+                return
             if not isinstance(action, str) or not isinstance(target, str) or not valid_target(action, target):
                 conn.sendall(b"ERR invalid action or target\n")
                 return
@@ -123,14 +382,14 @@ def handle_connection(conn: socket.socket) -> None:
                            stderr=subprocess.DEVNULL)
             conn.sendall(b"OK\n")
         except (OSError, UnicodeError, ValueError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
-            print(f"browser-bridge: host open failed: {exc}", file=sys.stderr, flush=True)
+            print(f"browser-bridge: host request failed: {exc}", file=sys.stderr, flush=True)
             try:
                 conn.sendall(b"ERR failed to open target\n")
             except OSError:
                 pass
 
 
-def serve(socket_path: Path = DEFAULT_HOST_SOCKET) -> None:
+def serve(socket_path: Path = DEFAULT_HOST_SOCKET, secrets: SecretConfig | None = None) -> None:
     socket_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if socket_path.exists() or socket_path.is_symlink():
         metadata = socket_path.lstat()
@@ -162,6 +421,14 @@ def serve(socket_path: Path = DEFAULT_HOST_SOCKET) -> None:
     socket_path.chmod(0o600)
     listener.listen(16)
     print(f"browser-bridge: listening on {socket_path}", flush=True)
+    if secrets is None:
+        print("browser-bridge: secrets disabled", flush=True)
+    else:
+        mode = "read-only" if secrets.read_only else "read-write"
+        print(f"browser-bridge: secrets {mode} in {secrets.keychain} (prefix {secrets.prefix!r})", flush=True)
+        if not secrets.keychain.exists():
+            print(f"browser-bridge: warning: {secrets.keychain} does not exist yet "
+                  f"(create it with: security create-keychain {secrets.keychain})", flush=True)
 
     def term_handler(_signum: int, _frame: object) -> None:
         raise KeyboardInterrupt
@@ -171,7 +438,7 @@ def serve(socket_path: Path = DEFAULT_HOST_SOCKET) -> None:
         with listener:
             while True:
                 conn, _ = listener.accept()
-                handle_connection(conn)
+                handle_connection(conn, secrets)
     except KeyboardInterrupt:
         pass
     finally:
@@ -183,23 +450,57 @@ def serve(socket_path: Path = DEFAULT_HOST_SOCKET) -> None:
             pass
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = sys.argv[1:] if argv is None else argv
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="browser-bridge",
-        description="Open browser URLs and paths in Finder or VS Code on a macOS host through a Lima Unix socket.")
+        description="Open URLs, paths and keychain secrets on a macOS host through a Lima Unix socket.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     subcommands = parser.add_subparsers(dest="command")
-    open_parser = subcommands.add_parser("open", help="Open URL or host-visible file/directory")
-    open_parser.add_argument("target")
-    open_parser.add_argument("--socket", type=Path, default=DEFAULT_GUEST_SOCKET)
+
+    def add_socket(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument("--socket", type=Path, default=DEFAULT_GUEST_SOCKET)
+
+    open_parser = subcommands.add_parser("open", help="Open URL or host-visible file/directory (default: current directory)")
+    open_parser.add_argument("target", nargs="?", default=".")
+    add_socket(open_parser)
     reveal_parser = subcommands.add_parser("reveal", help="Reveal host-visible file in macOS Finder")
     reveal_parser.add_argument("target")
-    reveal_parser.add_argument("--socket", type=Path, default=DEFAULT_GUEST_SOCKET)
+    add_socket(reveal_parser)
     code_parser = subcommands.add_parser("code", help="Open host-visible file or directory in VS Code")
     code_parser.add_argument("target", nargs="?", default=".")
-    code_parser.add_argument("--socket", type=Path, default=DEFAULT_GUEST_SOCKET)
+    add_socket(code_parser)
+
+    secret_parser = subcommands.add_parser("secret", help="Read or write secrets in the host keychain")
+    secret_commands = secret_parser.add_subparsers(dest="secret_command", required=True)
+    get_parser = secret_commands.add_parser("get", help="Print a secret")
+    get_parser.add_argument("-n", "--no-newline", action="store_true")
+    set_parser = secret_commands.add_parser("set", help="Store a secret read from stdin or a prompt")
+    delete_parser = secret_commands.add_parser("delete", help="Delete a secret")
+    for sub in (get_parser, set_parser, delete_parser):
+        sub.add_argument("name", help="service name, e.g. my-app or team/my-app")
+        sub.add_argument("account", nargs="?", default=DEFAULT_SECRET_ACCOUNT)
+        add_socket(sub)
+
+    keyring_parser = subcommands.add_parser("keyring", help="Use the host keychain as the guest keyring backend")
+    keyring_commands = keyring_parser.add_subparsers(dest="keyring_command", required=True)
+    install_parser = keyring_commands.add_parser("install", help="Install the keyring backend and its config")
+    install_parser.add_argument("--dir", type=Path, default=DEFAULT_KEYRING_DIR)
+    install_parser.add_argument("--force", action="store_true", help="overwrite an existing keyringrc.cfg")
+
     serve_parser = subcommands.add_parser("serve", help="Run macOS-only socket listener")
     serve_parser.add_argument("--socket", type=Path, default=DEFAULT_HOST_SOCKET)
+    serve_parser.add_argument("--keychain", default=os.environ.get("BROWSER_BRIDGE_KEYCHAIN", str(DEFAULT_KEYCHAIN)),
+                              help="keychain file for secrets (default: %(default)s)")
+    serve_parser.add_argument("--secret-prefix", default=os.environ.get("BROWSER_BRIDGE_SECRET_PREFIX", ""),
+                              help="prepended to every secret name on the host (required for login/system keychains)")
+    serve_parser.add_argument("--read-only-secrets", action="store_true", help="refuse secret set and delete")
+    serve_parser.add_argument("--no-secrets", action="store_true", help="disable all secret actions")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    parser = build_parser()
+    subcommands = next(action for action in parser._actions if isinstance(action, argparse._SubParsersAction))
 
     # Same executable can be symlinked as xdg-open or used via BROWSER.
     if len(args) == 1 and not args[0].startswith("-") and args[0] not in subcommands.choices:
@@ -209,11 +510,28 @@ def main(argv: list[str] | None = None) -> int:
     options = parser.parse_args(args)
     if options.command in ACTIONS:
         return send_request(options.command, options.target, options.socket)
+    if options.command == "secret":
+        action = {"get": "secret-get", "set": "secret-set", "delete": "secret-delete"}[options.secret_command]
+        value = None
+        if action == "secret-set":
+            value = read_secret_input(options.name, options.account)
+            if value is None:
+                print("browser-bridge: secret must be valid UTF-8", file=sys.stderr)
+                return 2
+        code, secret = secret_request(action, options.name, options.account, options.socket, value)
+        if code == 0 and secret is not None:
+            sys.stdout.write(secret if options.no_newline else secret + "\n")
+            sys.stdout.flush()
+        return code
+    if options.command == "keyring":
+        return install_keyring(options.dir, options.force)
     if options.command == "serve":
         if sys.platform != "darwin":
             parser.error("'serve' is only supported on macOS")
         try:
-            serve(options.socket)
+            secrets = None if options.no_secrets else make_secret_config(
+                options.keychain, options.secret_prefix, options.read_only_secrets)
+            serve(options.socket, secrets)
         except (OSError, RuntimeError) as exc:
             print(f"browser-bridge: {exc}", file=sys.stderr)
             return 1
