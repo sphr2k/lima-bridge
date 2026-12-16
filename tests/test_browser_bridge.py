@@ -7,7 +7,6 @@ import json
 import os
 import runpy
 import socket
-import subprocess
 import sys
 import threading
 import tempfile
@@ -420,54 +419,6 @@ class KeyringTests(unittest.TestCase):
                 self.assertIn("other.Thing", config.read_text())
                 self.assertEqual(bridge["install_keyring"](directory, force=True), 0)
                 self.assertIn("browser_bridge_keyring", config.read_text())
-
-
-@unittest.skipUnless(sys.platform == "darwin", "needs the macOS security tool")
-class MacKeychainIntegrationTests(unittest.TestCase):
-    def setUp(self):
-        self.directory = tempfile.TemporaryDirectory()
-        self.keychain = Path(self.directory.name) / "lima-test.keychain-db"
-        for argv in (["create-keychain", "-p", "pw", str(self.keychain)],
-                     ["set-keychain-settings", str(self.keychain)],
-                     ["unlock-keychain", "-p", "pw", str(self.keychain)]):
-            subprocess.run(["/usr/bin/security", *argv], check=True, capture_output=True)
-        self.config = SecretConfig(self.keychain, "it/", False)
-
-    def tearDown(self):
-        subprocess.run(["/usr/bin/security", "delete-keychain", str(self.keychain)], capture_output=True)
-        self.directory.cleanup()
-
-    def ask(self, **message):
-        conn, server = socket.socketpair()
-        thread = threading.Thread(target=bridge["handle_connection"], args=(server, self.config))
-        thread.start()
-        with conn:
-            conn.settimeout(60)
-            conn.sendall((json.dumps(message) + "\n").encode("utf-8"))
-            with conn.makefile("rb") as stream:
-                response = stream.readline()
-        thread.join(timeout=60)
-        return response
-
-    def test_round_trip_with_awkward_values(self):
-        values = ['s3"cr\\et', "with space  ", "it's #1; $HOME `x` !", "pässwörd 日本", "tab\there", "a" * 4000]
-        for value in values:
-            with self.subTest(value=value[:30]):
-                self.assertEqual(self.ask(action="secret-set", service="app/key", account="jan", value=value), b"OK\n")
-                reply = self.ask(action="secret-get", service="app/key", account="jan")
-                self.assertEqual(json.loads(reply[3:]), value)
-
-    def test_delete_and_not_found(self):
-        self.assertEqual(self.ask(action="secret-get", service="nope", account="jan"), b"ERR secret not found\n")
-        self.ask(action="secret-set", service="gone", account="jan", value="x")
-        self.assertEqual(self.ask(action="secret-delete", service="gone", account="jan"), b"OK\n")
-        self.assertEqual(self.ask(action="secret-delete", service="gone", account="jan"), b"ERR secret not found\n")
-
-    def test_prefix_is_applied_on_the_host(self):
-        self.ask(action="secret-set", service="scoped", account="jan", value="v")
-        found = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", "it/scoped", "-a", "jan", "-w",
-                                str(self.keychain)], capture_output=True, text=True)
-        self.assertEqual(found.stdout.strip(), "v")
 
 
 if __name__ == "__main__":

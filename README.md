@@ -183,6 +183,8 @@ security create-keychain ~/Library/Keychains/lima.keychain-db      # prompts for
 security set-keychain-settings ~/Library/Keychains/lima.keychain-db # no auto-lock timeout
 ~~~
 
+`security create-keychain` also adds the new file to your keychain search list. Compare `security list-keychains -d user` before and after, and make sure your login keychain is still listed and still the default (`security default-keychain -d user`).
+
 The keychain must be unlocked for the background listener to use it. It locks again after a reboot or logout; unlock it with `security unlock-keychain ~/Library/Keychains/lima.keychain-db`. While it is locked, lookups fail with `ERR secret lookup failed`.
 
 Items written through the bridge are created with `-T /usr/bin/security`, so reading them does not raise a macOS access dialog in the headless listener.
@@ -258,6 +260,6 @@ No network listener. The host service runs as the macOS user with a private 0600
 python3 -m unittest discover -s tests -v
 ~~~
 
-On macOS the test suite also runs the keychain round trip against a temporary keychain.
+The tests never touch a real keychain: the macOS `security` tool is mocked, because creating or deleting keychains changes the user's keychain search list.
 
 MIT license. Mise-only from v0.2.0 onward; the historical v0.1.0 Homebrew packaging is not maintained.
