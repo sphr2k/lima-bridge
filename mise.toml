@@ -1,7 +1,7 @@
 # Merge these sections into ~/.config/mise/config.toml on macOS.
 [tools."http:browser-bridge"]
 version = "0.3.0"
-url = "https://raw.githubusercontent.com/sphr2k/browser-bridge/v{{ version }}/bin/browser-bridge"
+url = "https://raw.githubusercontent.com/sphr2k/lima-bridge/v{{ version }}/bin/browser-bridge"
 bin = "browser-bridge"
 checksum = "sha256:622dee372e8f4d3276ca1d92f85578477eac06a867d959ea2b492325d4fe753c"
 

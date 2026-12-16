@@ -1,8 +1,12 @@
-# browser-bridge
+# lima-bridge
 
-Open URLs in the **macOS default browser** and open or reveal host files in **Finder** from a **Lima Linux guest**, using a forwarded Unix socket.
+The `browser-bridge` CLI connects a **Lima Linux guest** to its **macOS host** through a forwarded Unix socket:
 
-Pure Python standard library. No TCP ports, additional Python packages, or guest-side service.
+- open URLs in the **macOS default browser**,
+- open or reveal host files and directories in **Finder**, and open them in **VS Code**,
+- read and write **secrets in a dedicated macOS keychain**, including a **`keyring` backend** for the guest.
+
+Pure Python standard library. No TCP ports, additional Python packages, or guest-side service. (The optional keyring backend needs the `keyring` package in the guest, nothing else.)
 
 ## Install via mise (macOS and Linux)
 
@@ -12,7 +16,7 @@ Requires mise 2026.11+ and Python 3.10+.
 
 ~~~sh
 mise use -g \
-  --tool-option url=https://raw.githubusercontent.com/sphr2k/browser-bridge/v0.3.0/bin/browser-bridge \
+  --tool-option url=https://raw.githubusercontent.com/sphr2k/lima-bridge/v0.3.0/bin/browser-bridge \
   --tool-option bin=browser-bridge \
   --tool-option checksum=sha256:622dee372e8f4d3276ca1d92f85578477eac06a867d959ea2b492325d4fe753c \
   http:browser-bridge@0.3.0
@@ -46,6 +50,8 @@ mise bootstrap macos launchd-agents status
 
 Mise creates ~/Library/LaunchAgents/dev.mise.browser-bridge.plist. The listener starts at login and restarts when necessary. The socket is ~/.lima/browser-bridge.sock (mode 0600). Install with mise use -g first; launchd should not be started before the tool is present.
 
+Secret handling is configured with extra `serve` arguments, see [Secrets](#secrets-in-a-dedicated-macos-keychain).
+
 ## Lima: connect the guest to the macOS socket
 
 On macOS, add the following to your existing Lima instance config via limactl edit <instance-name>. If portForwards already exists, append the entry instead of replacing the array:
@@ -65,7 +71,7 @@ After configuring the Lima socket forwarding above, **run inside the Linux guest
 
 ~~~sh
 mise bootstrap \
-  --from https://github.com/sphr2k/browser-bridge.git \
+  --from https://github.com/sphr2k/lima-bridge.git \
   -E lima --only tools,dotfiles,task --yes
 ~~~
 
@@ -75,6 +81,7 @@ This reads the optional [mise.lima.toml](mise.lima.toml) module and performs all
 - Sets the global mise environment variable BROWSER=browser-bridge.
 - Deploys an executable ~/.local/bin/xdg-open wrapper through mise dotfiles that calls mise exec -- browser-bridge.
 - Preserves an existing ~/.local/bin/xdg-open instead of replacing it (create_if_missing = true).
+- Installs the optional keyring backend (`browser-bridge keyring install`, see below). It never overwrites an existing keyring config.
 
 It intentionally **does not start a Linux service**. Lima supplies the guest socket, and the macOS launchd service handles each request.
 
@@ -126,13 +133,15 @@ Put ~/.local/bin on PATH persistently in your Linux shell profile. The wrapper r
 
 ~~~sh
 browser-bridge open https://github.com
+browser-bridge open                      # current directory in a Finder window
 browser-bridge open /Users/you/projects
+browser-bridge open ../other-project     # relative paths are resolved in Lima
 browser-bridge reveal /Users/you/projects/notes.txt
 browser-bridge open file:///Users/you/projects
 xdg-open /Users/you/projects
 ~~~
 
-File paths are interpreted on the **macOS host**, not on Linux. A Linux-only path (for example /home/user/repo) cannot be opened in Finder unless it is also accessible on macOS under the provided path. open launches files in their default macOS app (directories in Finder); reveal selects them in Finder.
+File paths are interpreted on the **macOS host**, not on Linux. Relative paths (and `open` without an argument) are resolved to absolute paths in Lima first, exactly like for `code`, so they must be accessible under the same absolute path on macOS. A Linux-only path (for example /home/user/repo) cannot be opened in Finder. open launches files in their default macOS app (directories in Finder); reveal selects them in Finder.
 
 ## VS Code on the macOS host
 
@@ -144,7 +153,7 @@ From a source checkout, put its `bin` directory on the Lima shell's PATH to
 enable the bundled `code` command:
 
 ```sh
-export PATH="/path/to/browser-bridge/bin:$PATH"
+export PATH="/path/to/lima-bridge/bin:$PATH"
 cd /Users/you/projects
 code .
 code "/Users/you/projects/My Project/README.md"
@@ -163,13 +172,76 @@ exec mise exec -- browser-bridge code "$@"
 Relative paths are resolved in Lima and must be accessible under the same
 absolute path on macOS.
 
+## Secrets in a dedicated macOS keychain
+
+The guest can store and read secrets in a **separate keychain file on the macOS host**. The host only ever talks to that file (it passes the path to `/usr/bin/security`), so the guest cannot reach your login keychain.
+
+### 1. Create the keychain (macOS, once)
+
+~~~sh
+security create-keychain ~/Library/Keychains/lima.keychain-db      # prompts for a password
+security set-keychain-settings ~/Library/Keychains/lima.keychain-db # no auto-lock timeout
+~~~
+
+The keychain must be unlocked for the background listener to use it. It locks again after a reboot or logout; unlock it with `security unlock-keychain ~/Library/Keychains/lima.keychain-db`. While it is locked, lookups fail with `ERR secret lookup failed`.
+
+Items written through the bridge are created with `-T /usr/bin/security`, so reading them does not raise a macOS access dialog in the headless listener.
+
+### 2. Host options
+
+`serve` accepts, as arguments in the launchd `args` array or as environment variables:
+
+| Option | Environment | Meaning |
+| --- | --- | --- |
+| `--keychain PATH` | `BROWSER_BRIDGE_KEYCHAIN` | Keychain file, default `~/Library/Keychains/lima.keychain-db` |
+| `--secret-prefix PREFIX` | `BROWSER_BRIDGE_SECRET_PREFIX` | Prepended to every service name on the host, default empty |
+| `--read-only-secrets` | | Refuse `secret set` and `secret delete` |
+| `--no-secrets` | | Disable all secret actions |
+
+The prefix confines the guest to a namespace: with `--secret-prefix lima/`, `browser-bridge secret get app` reads the keychain item with service `lima/app`. Pointing `--keychain` at `login.keychain-db` or `System.keychain` is refused unless a prefix is set.
+
+~~~toml
+args = ["exec", "--", "browser-bridge", "serve", "--secret-prefix", "lima/"]
+~~~
+
+### 3. Use it from Lima
+
+~~~sh
+printf %s 'hunter2' | browser-bridge secret set my-app     # account defaults to "lima"
+browser-bridge secret get my-app
+browser-bridge secret get -n my-app jan                    # explicit account, no trailing newline
+browser-bridge secret delete my-app
+~~~
+
+`secret set` reads the value from stdin (or prompts on a terminal), so it never appears in a process list. Service names are letters, digits, `.`, `_`, `-`, with `/` between parts (`team/my-app`). Values are UTF-8, at most 8192 bytes, without newlines. Exit code 3 means "not found".
+
+### 4. keyring backend for the guest
+
+With the Python [`keyring`](https://pypi.org/project/keyring/) package installed in the guest (for example `mise use -g pipx:keyring` or `pipx install keyring`):
+
+~~~sh
+browser-bridge keyring install       # writes the backend and ~/.config/python_keyring/keyringrc.cfg
+keyring set my-app jan
+keyring get my-app jan
+keyring del my-app jan
+~~~
+
+`keyring install` puts `browser_bridge_keyring.py` into `~/.local/share/browser-bridge` and points keyring at it. It does not replace an existing keyringrc.cfg unless you pass `--force`. From then on every program in the guest that uses `keyring` stores its secrets in the host keychain. The service name is the keychain service (with the host prefix), the username is the account.
+
+Secrets set with keyring or `browser-bridge secret set` are the same items on the host: `security find-generic-password -s my-app -a jan -w ~/Library/Keychains/lima.keychain-db`.
+
 ## CLI reference
 
 ~~~text
-browser-bridge open URL_OR_HOST_PATH [--socket GUEST_SOCKET]
+browser-bridge open [URL_OR_HOST_PATH] [--socket GUEST_SOCKET]   # default: current directory
 browser-bridge reveal HOST_PATH [--socket GUEST_SOCKET]
 browser-bridge code [HOST_PATH] [--socket GUEST_SOCKET]
-browser-bridge serve [--socket HOST_SOCKET]   # macOS only
+browser-bridge secret get [-n] NAME [ACCOUNT] [--socket GUEST_SOCKET]
+browser-bridge secret set NAME [ACCOUNT] [--socket GUEST_SOCKET]    # value from stdin
+browser-bridge secret delete NAME [ACCOUNT] [--socket GUEST_SOCKET]
+browser-bridge keyring install [--dir DIR] [--force]
+browser-bridge serve [--socket HOST_SOCKET] [--keychain PATH] [--secret-prefix PREFIX]
+                     [--read-only-secrets] [--no-secrets]       # macOS only
 browser-bridge URL_OR_HOST_PATH              # BROWSER / xdg-open compatible
 browser-bridge --version
 ~~~
@@ -178,10 +250,14 @@ browser-bridge --version
 
 No network listener. The host service runs as the macOS user with a private 0600 Unix socket, accepts open with HTTP(S) URLs or absolute host paths, and reveal and code with absolute host paths, and invokes /usr/bin/open without a shell. A trusted guest with access to the socket can still ask the host to open local files or applications; do not expose the socket to untrusted workloads. The tool does not transfer files.
 
+**Secrets:** every process in the guest that can reach the socket can read, overwrite and delete every item in the configured keychain (within the prefix). Keep that keychain dedicated to what the guest may see, and use `--read-only-secrets` or `--no-secrets` where that fits. Names and values are validated on the host, `/usr/bin/security` is run without a shell, and a value is passed to it over stdin and checked by reading it back. Secrets are never logged.
+
 ## Development
 
 ~~~sh
 python3 -m unittest discover -s tests -v
 ~~~
+
+On macOS the test suite also runs the keychain round trip against a temporary keychain.
 
 MIT license. Mise-only from v0.2.0 onward; the historical v0.1.0 Homebrew packaging is not maintained.
