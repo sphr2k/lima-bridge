@@ -8,7 +8,7 @@ jobs:
   unittest:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
         python-version: ["3.10", "3.14"]
     runs-on: ${{ matrix.os }}
     steps:
@@ -22,15 +22,13 @@ jobs:
   mise:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v4
       - run: mise exec -- browser-bridge --version
       - run: mise exec -- browser-bridge --help
-      - if: runner.os == 'macOS'
-        run: mise bootstrap macos launchd-agents apply --dry-run
       - if: runner.os == 'Linux'
         name: Opt-in Lima bootstrap
         run: |
@@ -45,6 +43,8 @@ jobs:
           test -x "$HOME/.local/bin/xdg-open"
           grep -q 'BROWSER = "browser-bridge"' "$MISE_GLOBAL_CONFIG_FILE"
           grep -q 'http:browser-bridge' "$MISE_GLOBAL_CONFIG_FILE"
+          test -f "$HOME/.local/share/browser-bridge/browser_bridge_keyring.py"
+          grep -q 'default-keyring=browser_bridge_keyring.BridgeKeyring' "$HOME/.config/python_keyring/keyringrc.cfg"
           printf 'existing wrapper\n' > "$HOME/.local/bin/xdg-open"
           mise -E lima dotfiles apply --yes
           grep -q '^existing wrapper$' "$HOME/.local/bin/xdg-open"

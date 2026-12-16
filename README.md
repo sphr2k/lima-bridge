@@ -16,10 +16,10 @@ Requires mise 2026.11+ and Python 3.10+.
 
 ~~~sh
 mise use -g \
-  --tool-option url=https://raw.githubusercontent.com/sphr2k/lima-bridge/v0.3.0/bin/browser-bridge \
+  --tool-option url=https://raw.githubusercontent.com/sphr2k/lima-bridge/v0.4.0/bin/browser-bridge \
   --tool-option bin=browser-bridge \
-  --tool-option checksum=sha256:622dee372e8f4d3276ca1d92f85578477eac06a867d959ea2b492325d4fe753c \
-  http:browser-bridge@0.3.0
+  --tool-option checksum=sha256:823cd4d9935fc7d03427b38625ec5360659403f39663a4e8e2dbe19d788685f9 \
+  http:browser-bridge@0.4.0
 
 mise exec -- browser-bridge --version
 ~~~
