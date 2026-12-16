@@ -35,6 +35,7 @@ jobs:
           tmp="$(mktemp -d)"
           mkdir -p "$tmp/home" "$tmp/config" "$tmp/data" "$tmp/state"
           export HOME="$tmp/home"
+          export XDG_CONFIG_HOME="$tmp/home/.config"
           export MISE_CONFIG_DIR="$tmp/config"
           export MISE_GLOBAL_CONFIG_FILE="$tmp/config/config.toml"
           export MISE_DATA_DIR="$tmp/data"
