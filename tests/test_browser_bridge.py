@@ -340,6 +340,113 @@ class SecretClientTests(HostHarness, unittest.TestCase):
         self.assertEqual(bridge["secret_request"]("secret-get", "foo", "a b", Path("/nonexistent.sock")), (2, None))
 
 
+class VersionTests(HostHarness, unittest.TestCase):
+    def test_host_reports_its_version(self):
+        response, run = self.invoke_host({"action": "version"})
+        self.assertEqual(response, f"OK {bridge['VERSION']}\n".encode())
+        run.assert_not_called()
+
+    def check(self, reply):
+        with tempfile.TemporaryDirectory() as directory:
+            socket_path = Path(directory) / "bridge.sock"
+            received = self.fake_host(socket_path, reply)
+            out = io.StringIO()
+            with redirect_stdout(out), patch("sys.stderr", io.StringIO()):
+                code = bridge["check_version"](socket_path)
+            self.assertEqual(received(), [{"action": "version"}])
+            return code, out.getvalue()
+
+    def test_matching_versions(self):
+        code, out = self.check(f"OK {bridge['VERSION']}\n".encode())
+        self.assertEqual(code, 0)
+        self.assertIn(f"server {bridge['VERSION']}", out)
+
+    def test_mismatching_versions(self):
+        code, out = self.check(b"OK 0.0.1\n")
+        self.assertEqual(code, 1)
+        self.assertIn("server 0.0.1", out)
+
+    def test_server_without_version_support(self):
+        code, out = self.check(b"ERR invalid action or target\n")
+        self.assertEqual(code, 1)
+        self.assertIn("older", out)
+
+    def test_unreachable_host(self):
+        with tempfile.TemporaryDirectory() as directory, patch("sys.stderr", io.StringIO()):
+            self.assertEqual(bridge["check_version"](Path(directory) / "missing.sock"), 1)
+
+
+class EnsureKeychainTests(unittest.TestCase):
+    def run_ensure(self, keychain, results):
+        with patch("subprocess.run", side_effect=results) as run, redirect_stdout(io.StringIO()):
+            bridge["ensure_keychain"](SecretConfig(keychain, "", False))
+        return [call.args[0][1:] for call in run.call_args_list]
+
+    def test_creates_missing_keychain_and_restores_search_list(self):
+        with tempfile.TemporaryDirectory() as directory:
+            keychain = Path(directory) / "lima.keychain-db"
+
+            def fake(argv, **kwargs):
+                self.assertEqual(argv[0], "/usr/bin/security")
+                if argv[1] == "create-keychain":
+                    keychain.touch()
+                if argv[1] == "list-keychains" and "-s" not in argv:
+                    return result(stdout=b'    "/Users/me/Library/Keychains/login.keychain-db"\n')
+                return result()
+
+            calls = self.run_ensure(keychain, fake)
+            self.assertEqual(calls, [
+                ["list-keychains", "-d", "user"],
+                ["create-keychain", "-p", "", str(keychain)],
+                ["set-keychain-settings", str(keychain)],
+                ["list-keychains", "-d", "user", "-s", "/Users/me/Library/Keychains/login.keychain-db"],
+                ["unlock-keychain", "-p", "", str(keychain)],
+            ])
+
+    def test_existing_keychain_is_only_unlocked(self):
+        with tempfile.TemporaryDirectory() as directory:
+            keychain = Path(directory) / "lima.keychain-db"
+            keychain.touch()
+            self.assertEqual(self.run_ensure(keychain, [result()]), [["unlock-keychain", "-p", "", str(keychain)]])
+
+    def test_protected_keychain_is_never_created(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(self.run_ensure(Path(directory) / "login.keychain-db", []), [])
+
+    def test_failure_is_not_fatal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            keychain = Path(directory) / "lima.keychain-db"
+            calls = self.run_ensure(keychain, [result(), result(returncode=1)])
+            self.assertEqual([call[0] for call in calls], ["list-keychains", "create-keychain"])
+            self.assertFalse(keychain.exists())
+
+
+class RestartTests(unittest.TestCase):
+    def restart(self, platform, returncode=0):
+        completed = SimpleNamespace(returncode=returncode, stderr=b"boom")
+        with patch("sys.platform", platform), patch("subprocess.run", return_value=completed) as run, \
+                redirect_stdout(io.StringIO()), patch("sys.stderr", io.StringIO()):
+            code = bridge["restart_service"]()
+        return code, run
+
+    def test_kickstarts_the_launchd_agent(self):
+        code, run = self.restart("darwin")
+        self.assertEqual(code, 0)
+        self.assertEqual(run.call_args.args[0],
+                         ["/bin/launchctl", "kickstart", "-k", f"gui/{os.getuid()}/dev.mise.browser-bridge"])
+
+    def test_agent_not_loaded_is_not_an_error(self):
+        self.assertEqual(self.restart("darwin", 113)[0], 0)
+
+    def test_other_failures_are_reported(self):
+        self.assertEqual(self.restart("darwin", 5)[0], 1)
+
+    def test_nothing_to_do_off_macos(self):
+        code, run = self.restart("linux")
+        self.assertEqual(code, 0)
+        run.assert_not_called()
+
+
 class KeyringTests(unittest.TestCase):
     def namespace(self):
         class KeyringBackend:

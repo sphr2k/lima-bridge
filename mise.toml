@@ -1,9 +1,9 @@
 # Merge these sections into ~/.config/mise/config.toml on macOS.
 [tools."http:browser-bridge"]
-version = "0.4.0"
+version = "0.4.1"
 url = "https://raw.githubusercontent.com/sphr2k/lima-bridge/v{{ version }}/bin/browser-bridge"
 bin = "browser-bridge"
-checksum = "sha256:823cd4d9935fc7d03427b38625ec5360659403f39663a4e8e2dbe19d788685f9"
+checksum = "sha256:7de7f67e612638822dcfdc30215f438b581d1ed7d01ba9e628c770bf622c3ea6"
 
 [bootstrap.macos.launchd.agents.browser-bridge]
 # Default executable path from the official mise.run installer.
@@ -12,3 +12,9 @@ program = "~/.local/bin/mise"
 args = ["exec", "--", "browser-bridge", "serve"]
 run_at_load = true
 keep_alive = true
+
+# `mise bootstrap` ends here: restart the macOS listener so it runs the pinned version.
+# A no-op where there is no launchd agent; never fails the bootstrap.
+[tasks.bootstrap]
+description = "Restart the browser-bridge listener on the pinned version"
+run = "mise exec -- browser-bridge restart || true"

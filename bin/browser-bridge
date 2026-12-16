@@ -18,7 +18,7 @@ import subprocess
 import sys
 from urllib.parse import unquote, urlsplit
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 MAX_MESSAGE_BYTES = 65536
 MAX_SECRET_BYTES = 8192
 SECRET_TIMEOUT = 30
@@ -31,6 +31,10 @@ ACTIONS = {"open", "reveal", "code"}
 SECRET_ACTIONS = {"secret-get", "secret-set", "secret-delete"}
 EXIT_NOT_FOUND = 3
 SECURITY = "/usr/bin/security"
+LAUNCHCTL = "/bin/launchctl"
+LAUNCHD_LABEL = "dev.mise.browser-bridge"
+LAUNCHD_NOT_FOUND = 113
+KEYCHAIN_TIMEOUT = 15
 PROTECTED_KEYCHAINS = {"login.keychain", "login.keychain-db", "system.keychain", "system.keychain-db"}
 SECRET_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-z0-9._-]*)*")
 SECRET_ACCOUNT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._@+-]{0,127}")
@@ -322,6 +326,92 @@ def keychain_delete(config: SecretConfig, service: str, account: str) -> bytes:
     return b"OK\n" if result.returncode == 0 else b"ERR secret delete failed\n"
 
 
+def _security(*args: str) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run([SECURITY, *args], timeout=KEYCHAIN_TIMEOUT,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"browser-bridge: security {args[0]} failed: {exc}", file=sys.stderr, flush=True)
+        return None
+
+
+def _user_keychains() -> list[str] | None:
+    result = _security("list-keychains", "-d", "user")
+    if result is None or result.returncode != 0:
+        return None
+    paths = [line.strip().strip('"') for line in result.stdout.decode("utf-8", "replace").splitlines()]
+    return [path for path in paths if path]
+
+
+def ensure_keychain(config: SecretConfig) -> None:
+    """Create the dedicated keychain on first start and unlock it. Never fatal.
+
+    A keychain created here has an empty password and no auto-lock, so the headless listener can
+    always use it; it is protected by file permissions only and is meant for the guest's secrets.
+    The user's keychain search list is restored because create-keychain would add the new file.
+    A keychain that already exists keeps its own password: the empty-password unlock then just fails.
+    """
+    path = str(config.keychain)
+    created = False
+    if not config.keychain.exists():
+        if os.path.basename(os.path.realpath(path)).lower() in PROTECTED_KEYCHAINS:
+            print(f"browser-bridge: warning: {path} does not exist and will not be created", flush=True)
+            return
+        config.keychain.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        searched = _user_keychains()
+        result = _security("create-keychain", "-p", "", path)
+        if result is None or result.returncode != 0 or not config.keychain.exists():
+            print(f"browser-bridge: warning: could not create keychain {path}", flush=True)
+            return
+        created = True
+        _security("set-keychain-settings", path)
+        if searched:
+            _security("list-keychains", "-d", "user", "-s", *searched)
+        print(f"browser-bridge: created keychain {path}", flush=True)
+    result = _security("unlock-keychain", "-p", "", path)
+    if created and (result is None or result.returncode != 0):
+        print(f"browser-bridge: warning: could not unlock new keychain {path}", flush=True)
+
+
+def check_version(socket_path: Path = DEFAULT_GUEST_SOCKET) -> int:
+    """Compare this client with the host listener. Exit 0 only when both run the same version."""
+    reply = exchange({"action": "version"}, socket_path)
+    if reply is None:
+        return 1
+    if reply.startswith(b"OK ") and reply.endswith(b"\n"):
+        server = reply[3:-1].decode("utf-8", "replace")
+        print(f"client {VERSION}, server {server}")
+        if server == VERSION:
+            return 0
+        print("browser-bridge: version mismatch; on the Mac run: mise bootstrap "
+              "(or: browser-bridge restart after mise install)", file=sys.stderr)
+        return 1
+    print(f"client {VERSION}, server older than 0.4.1 (no version support)")
+    print("browser-bridge: restart the host listener: mise bootstrap (or: browser-bridge restart)", file=sys.stderr)
+    return 1
+
+
+def restart_service(label: str = LAUNCHD_LABEL) -> int:
+    """Restart the launchd agent so it runs the currently pinned version. Safe to repeat."""
+    if sys.platform != "darwin":
+        print("browser-bridge: nothing to restart (the listener only runs on macOS)")
+        return 0
+    try:
+        result = subprocess.run([LAUNCHCTL, "kickstart", "-k", f"gui/{os.getuid()}/{label}"],
+                                timeout=KEYCHAIN_TIMEOUT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"browser-bridge: restart failed: {exc}", file=sys.stderr)
+        return 1
+    if result.returncode == 0:
+        print(f"browser-bridge: restarted {label}")
+        return 0
+    if result.returncode == LAUNCHD_NOT_FOUND:
+        print(f"browser-bridge: {label} is not loaded; run: mise bootstrap macos launchd-agents apply --yes")
+        return 0
+    print(f"browser-bridge: restart failed: {result.stderr.decode('utf-8', 'replace').strip()}", file=sys.stderr)
+    return 1
+
+
 def handle_secret(config: SecretConfig | None, action: str, message: dict) -> bytes:
     if config is None:
         return b"ERR secrets not enabled\n"
@@ -358,6 +448,9 @@ def handle_connection(conn: socket.socket, secrets: SecretConfig | None = None) 
                 conn.sendall(b"ERR invalid request\n")
                 return
             action, target = message.get("action"), message.get("target")
+            if action == "version":
+                conn.sendall(f"OK {VERSION}\n".encode())
+                return
             if isinstance(action, str) and action in SECRET_ACTIONS:
                 conn.sendall(handle_secret(secrets, action, message))
                 return
@@ -420,15 +513,13 @@ def serve(socket_path: Path = DEFAULT_HOST_SOCKET, secrets: SecretConfig | None 
     inode = socket_path.stat().st_ino
     socket_path.chmod(0o600)
     listener.listen(16)
-    print(f"browser-bridge: listening on {socket_path}", flush=True)
+    print(f"browser-bridge {VERSION}: listening on {socket_path}", flush=True)
     if secrets is None:
         print("browser-bridge: secrets disabled", flush=True)
     else:
         mode = "read-only" if secrets.read_only else "read-write"
         print(f"browser-bridge: secrets {mode} in {secrets.keychain} (prefix {secrets.prefix!r})", flush=True)
-        if not secrets.keychain.exists():
-            print(f"browser-bridge: warning: {secrets.keychain} does not exist yet "
-                  f"(create it with: security create-keychain {secrets.keychain})", flush=True)
+        ensure_keychain(secrets)
 
     def term_handler(_signum: int, _frame: object) -> None:
         raise KeyboardInterrupt
@@ -480,6 +571,11 @@ def build_parser() -> argparse.ArgumentParser:
         sub.add_argument("account", nargs="?", default=DEFAULT_SECRET_ACCOUNT)
         add_socket(sub)
 
+    status_parser = subcommands.add_parser("status", help="Compare client and host listener versions (exit 1 if they differ)")
+    add_socket(status_parser)
+    restart_parser = subcommands.add_parser("restart", help="Restart the macOS launchd listener (no-op elsewhere)")
+    restart_parser.add_argument("--label", default=LAUNCHD_LABEL)
+
     keyring_parser = subcommands.add_parser("keyring", help="Use the host keychain as the guest keyring backend")
     keyring_commands = keyring_parser.add_subparsers(dest="keyring_command", required=True)
     install_parser = keyring_commands.add_parser("install", help="Install the keyring backend and its config")
@@ -523,6 +619,10 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(secret if options.no_newline else secret + "\n")
             sys.stdout.flush()
         return code
+    if options.command == "status":
+        return check_version(options.socket)
+    if options.command == "restart":
+        return restart_service(options.label)
     if options.command == "keyring":
         return install_keyring(options.dir, options.force)
     if options.command == "serve":
