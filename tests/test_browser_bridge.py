@@ -352,7 +352,7 @@ class RunTests(HostHarness, unittest.TestCase):
     def test_exports_fields_and_fetches_each_secret_once(self):
         reply = b'OK ' + json.dumps(json.dumps({"url": "https://x", "port": 443})).encode() + b"\n"
         code, execvpe, received, _ = self.run_main(
-            ["-e", "URL=team/app:url", "-e", "PORT=team/app:port", "-e", "RAW=team/app", "--", "tool", "--flag"], reply)
+            ["-e", "URL=team/app#/url", "-e", "PORT=team/app#/port", "-e", "RAW=team/app", "--", "tool", "--flag"], reply)
         self.assertEqual(code, 0)
         self.assertEqual(received, [{"action": "secret-get", "service": "team/app",
                                      "account": bridge["DEFAULT_SECRET_ACCOUNT"]}])
@@ -362,9 +362,9 @@ class RunTests(HostHarness, unittest.TestCase):
         self.assertEqual(json.loads(environment["RAW"]), {"url": "https://x", "port": 443})
 
     def test_missing_field_does_not_exec(self):
-        code, execvpe, _, stderr = self.run_main(["-e", "X=app:nope", "--", "tool"], b'OK "{\\"a\\":\\"b\\"}"\n')
+        code, execvpe, _, stderr = self.run_main(["-e", "X=app#/nope", "--", "tool"], b'OK "{\\"a\\":\\"b\\"}"\n')
         self.assertEqual(code, 2)
-        self.assertIn("no JSON field nope", stderr)
+        self.assertIn("no JSON value at /nope", stderr)
         execvpe.assert_not_called()
 
     def test_not_found_passes_exit_code(self):
@@ -373,11 +373,34 @@ class RunTests(HostHarness, unittest.TestCase):
         execvpe.assert_not_called()
 
     def test_invalid_spec_and_missing_command_never_connect(self):
-        for args in (["-e", "1X=app", "--", "tool"], ["-e", "X=app"], ["-e", "X=app", "--"]):
+        for args in (["-e", "1X=app", "--", "tool"], ["-e", "X=app#nope", "--", "tool"], ["-e", "X=app#/a~2", "--", "tool"],
+                     ["-e", "X=app:field", "--", "tool"], ["-e", "X=app"], ["-e", "X=app", "--"]):
             with self.subTest(args=args):
                 code, execvpe, _, _ = self.run_main(args, None)
                 self.assertEqual(code, 2)
                 execvpe.assert_not_called()
+
+
+class PointerTests(unittest.TestCase):
+    document = {"a": {"b/c": ["x", {"m~n": "deep"}]}, "": "empty key", "n": None}
+
+    def test_rfc6901_resolution(self):
+        resolve = bridge["resolve_pointer"]
+        cases = {
+            "": self.document,
+            "/a/b~1c/0": "x",
+            "/a/b~1c/1/m~0n": "deep",
+            "/": "empty key",
+            "/n": None,
+        }
+        for pointer, expected in cases.items():
+            with self.subTest(pointer=pointer):
+                self.assertEqual(resolve(self.document, pointer), (True, expected))
+
+    def test_missing_values(self):
+        for pointer in ("/missing", "/a/b~1c/2", "/a/b~1c/01", "/a/b~1c/-", "/a/b~1c/0/x"):
+            with self.subTest(pointer=pointer):
+                self.assertEqual(bridge["resolve_pointer"](self.document, pointer), (False, None))
 
 
 class VersionTests(HostHarness, unittest.TestCase):

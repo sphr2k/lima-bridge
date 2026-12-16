@@ -18,7 +18,7 @@ import subprocess
 import sys
 from urllib.parse import unquote, urlsplit
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 MAX_MESSAGE_BYTES = 65536
 MAX_SECRET_BYTES = 8192
 SECRET_TIMEOUT = 30
@@ -41,8 +41,9 @@ PROTECTED_KEYCHAINS = {"login.keychain", "login.keychain-db", "system.keychain",
 SECRET_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-z0-9._-]*)*")
 SECRET_ACCOUNT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._@+-]{0,127}")
 SECRET_PREFIX_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._/-]{0,127}")
-# run --env VAR=NAME or VAR=NAME:FIELD (":" never occurs in secret names)
-RUN_ENV_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=([^:]+)(?::([A-Za-z0-9_-]+))?")
+# run --env VAR=NAME or VAR=NAME#POINTER, POINTER an RFC 6901 JSON Pointer ("#" never occurs in secret names)
+RUN_ENV_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=([^#]+)(?:#((?:/(?:[^~/]|~[01])*)*))?")
+ARRAY_INDEX_RE = re.compile(r"0|[1-9][0-9]*")
 
 SecretConfig = collections.namedtuple("SecretConfig", ["keychain", "prefix", "read_only"])
 
@@ -253,8 +254,23 @@ def read_secret_input(service: str, account: str) -> str | None:
     return text[:-1] if text.endswith("\n") else text
 
 
+def resolve_pointer(document: object, pointer: str) -> tuple[bool, object]:
+    """Resolve an RFC 6901 JSON Pointer. Return (found, value)."""
+    if pointer == "":
+        return True, document
+    for token in pointer[1:].split("/"):
+        token = token.replace("~1", "/").replace("~0", "~")
+        if isinstance(document, dict) and token in document:
+            document = document[token]
+        elif isinstance(document, list) and ARRAY_INDEX_RE.fullmatch(token) and int(token) < len(document):
+            document = document[int(token)]
+        else:
+            return False, None
+    return True, document
+
+
 def run_with_secrets(specs: list[str], command: list[str], socket_path: Path = DEFAULT_GUEST_SOCKET) -> int:
-    """Export secrets (or one JSON field of them) as environment variables, then exec command."""
+    """Export secrets (or a value inside their JSON, by JSON Pointer) as environment variables, then exec command."""
     if command[:1] == ["--"]:
         command = command[1:]
     if not command:
@@ -264,7 +280,7 @@ def run_with_secrets(specs: list[str], command: list[str], socket_path: Path = D
     for spec in specs:
         match = RUN_ENV_RE.fullmatch(spec)
         if match is None:
-            print(f"browser-bridge: invalid --env {spec!r} (expected VAR=NAME or VAR=NAME:FIELD)", file=sys.stderr)
+            print(f"browser-bridge: invalid --env {spec!r} (expected VAR=NAME or VAR=NAME#/json/pointer)", file=sys.stderr)
             return 2
         parsed.append(match.groups())
     secrets = {}
@@ -273,17 +289,16 @@ def run_with_secrets(specs: list[str], command: list[str], socket_path: Path = D
         if code != 0:
             return code
     environment = dict(os.environ)
-    for variable, name, field in parsed:
+    for variable, name, pointer in parsed:
         value = secrets[name]
-        if field is not None:
+        if pointer is not None:
             try:
-                document = json.loads(value)
+                found, value = resolve_pointer(json.loads(value), pointer)
             except ValueError:
-                document = None
-            if not isinstance(document, dict) or field not in document:
-                print(f"browser-bridge: secret {name} has no JSON field {field}", file=sys.stderr)
+                found = False
+            if not found:
+                print(f"browser-bridge: secret {name} has no JSON value at {pointer or '(root)'}", file=sys.stderr)
                 return 2
-            value = document[field]
             if not isinstance(value, str):
                 value = json.dumps(value, separators=(",", ":"))
         environment[variable] = value
@@ -622,8 +637,8 @@ def build_parser() -> argparse.ArgumentParser:
         add_socket(sub)
 
     run_parser = subcommands.add_parser("run", help="Run a command with secrets as environment variables")
-    run_parser.add_argument("-e", "--env", action="append", default=[], metavar="VAR=NAME[:FIELD]",
-                            help="set VAR to secret NAME, or to FIELD of its JSON value (repeatable)")
+    run_parser.add_argument("-e", "--env", action="append", default=[], metavar="VAR=NAME[#POINTER]",
+                            help="set VAR to secret NAME, or to the value at an RFC 6901 JSON Pointer inside it (repeatable)")
     add_socket(run_parser)
     run_parser.add_argument("cmd", nargs=argparse.REMAINDER, metavar="-- COMMAND [ARG ...]")
 

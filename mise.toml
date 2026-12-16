@@ -1,9 +1,9 @@
 # Merge these sections into ~/.config/mise/config.toml on macOS.
 [tools."http:browser-bridge"]
-version = "0.5.0"
+version = "0.6.0"
 url = "https://raw.githubusercontent.com/sphr2k/lima-bridge/v{{ version }}/bin/browser-bridge"
 bin = "browser-bridge"
-checksum = "sha256:8fdc52810b5d24c832ec4a5f4c4993aa7a692ad1a474dfb409b5664ed321d1f5"
+checksum = "sha256:39dbd8acb2c960ced357b5b5f54ee54bd36f6fdbe4eedf86f722b4ceda8cd480"
 
 [bootstrap.macos.launchd.agents.browser-bridge]
 # Default executable path from the official mise.run installer.

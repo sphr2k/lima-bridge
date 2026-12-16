@@ -16,10 +16,10 @@ Requires mise 2026.11+ and Python 3.10+.
 
 ~~~sh
 mise use -g \
-  --tool-option url=https://raw.githubusercontent.com/sphr2k/lima-bridge/v0.5.0/bin/browser-bridge \
+  --tool-option url=https://raw.githubusercontent.com/sphr2k/lima-bridge/v0.6.0/bin/browser-bridge \
   --tool-option bin=browser-bridge \
-  --tool-option checksum=sha256:8fdc52810b5d24c832ec4a5f4c4993aa7a692ad1a474dfb409b5664ed321d1f5 \
-  http:browser-bridge@0.5.0
+  --tool-option checksum=sha256:39dbd8acb2c960ced357b5b5f54ee54bd36f6fdbe4eedf86f722b4ceda8cd480 \
+  http:browser-bridge@0.6.0
 
 mise exec -- browser-bridge --version
 ~~~
@@ -64,7 +64,7 @@ mise bootstrap          # installs the pinned tool, applies the agent and restar
 ### Checking client and server versions
 
 ~~~sh
-browser-bridge status      # in Lima: "client 0.5.0, server 0.5.0"; exit 1 if they differ
+browser-bridge status      # in Lima: "client 0.6.0, server 0.6.0"; exit 1 if they differ
 ~~~
 
 The listener also logs its version at startup. A listener older than 0.4.1 cannot answer; `status` then reports it as outdated.
@@ -233,12 +233,12 @@ browser-bridge secret delete my-app
 
 ### 4. Run a command with secrets
 
-`run` sets environment variables from secrets and then replaces itself with the command, like `doppler run` or `op run`. `VAR=NAME` takes the whole value, `VAR=NAME:FIELD` one top-level field of a JSON value (non-string fields as compact JSON). Each secret is fetched once; nothing is written to disk or shows up in the process list.
+`run` sets environment variables from secrets and then replaces itself with the command, like `doppler run` or `op run`. `VAR=NAME` takes the whole value. `VAR=NAME#POINTER` parses the value as JSON and takes the part an [RFC 6901](https://www.rfc-editor.org/rfc/rfc6901) JSON Pointer selects: `#/password`, `#/db/hosts/0`, with `~1` for `/` and `~0` for `~` inside keys. Non-string values are exported as compact JSON. Each secret is fetched once; nothing is written to disk or shows up in the process list.
 
 ~~~sh
 browser-bridge run \
-  -e OPENSEARCH_URL=opensearch:url \
-  -e OPENSEARCH_PASSWORD=opensearch:password \
+  -e OPENSEARCH_URL=opensearch#/url \
+  -e OPENSEARCH_PASSWORD=opensearch#/password \
   -- uvx opensearch-mcp-server-py
 ~~~
 
@@ -247,12 +247,12 @@ This keeps MCP client configs declarative, for example in `.mcp.json`:
 ~~~json
 "opensearch": {
   "command": "browser-bridge",
-  "args": ["run", "-e", "OPENSEARCH_URL=opensearch:url", "-e", "OPENSEARCH_PASSWORD=opensearch:password",
+  "args": ["run", "-e", "OPENSEARCH_URL=opensearch#/url", "-e", "OPENSEARCH_PASSWORD=opensearch#/password",
            "--", "uvx", "opensearch-mcp-server-py"]
 }
 ~~~
 
-A missing secret exits with 3, a missing field with 2; the command is not started in either case.
+A missing secret exits with 3, a missing JSON value with 2; the command is not started in either case.
 
 ### 5. keyring backend for the guest
 
@@ -278,7 +278,7 @@ browser-bridge code [HOST_PATH] [--socket GUEST_SOCKET]
 browser-bridge secret get [-n] NAME [ACCOUNT] [--socket GUEST_SOCKET]
 browser-bridge secret set NAME [ACCOUNT] [--socket GUEST_SOCKET]    # value from stdin
 browser-bridge secret delete NAME [ACCOUNT] [--socket GUEST_SOCKET]
-browser-bridge run [-e VAR=NAME[:FIELD]]... [--socket GUEST_SOCKET] -- COMMAND [ARG ...]
+browser-bridge run [-e VAR=NAME[#POINTER]]... [--socket GUEST_SOCKET] -- COMMAND [ARG ...]
 browser-bridge keyring install [--dir DIR] [--force]
 browser-bridge status [--socket GUEST_SOCKET]                    # client vs. host version, exit 1 if different
 browser-bridge restart [--label LAUNCHD_LABEL]                   # macOS: restart the launchd listener
