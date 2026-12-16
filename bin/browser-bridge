@@ -18,7 +18,7 @@ import subprocess
 import sys
 from urllib.parse import unquote, urlsplit
 
-VERSION = "0.4.2"
+VERSION = "0.5.0"
 MAX_MESSAGE_BYTES = 65536
 MAX_SECRET_BYTES = 8192
 SECRET_TIMEOUT = 30
@@ -41,6 +41,8 @@ PROTECTED_KEYCHAINS = {"login.keychain", "login.keychain-db", "system.keychain",
 SECRET_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-z0-9._-]*)*")
 SECRET_ACCOUNT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._@+-]{0,127}")
 SECRET_PREFIX_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._/-]{0,127}")
+# run --env VAR=NAME or VAR=NAME:FIELD (":" never occurs in secret names)
+RUN_ENV_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=([^:]+)(?::([A-Za-z0-9_-]+))?")
 
 SecretConfig = collections.namedtuple("SecretConfig", ["keychain", "prefix", "read_only"])
 
@@ -249,6 +251,48 @@ def read_secret_input(service: str, account: str) -> str | None:
     except UnicodeDecodeError:
         return None
     return text[:-1] if text.endswith("\n") else text
+
+
+def run_with_secrets(specs: list[str], command: list[str], socket_path: Path = DEFAULT_GUEST_SOCKET) -> int:
+    """Export secrets (or one JSON field of them) as environment variables, then exec command."""
+    if command[:1] == ["--"]:
+        command = command[1:]
+    if not command:
+        print("browser-bridge: run needs a command after --", file=sys.stderr)
+        return 2
+    parsed = []
+    for spec in specs:
+        match = RUN_ENV_RE.fullmatch(spec)
+        if match is None:
+            print(f"browser-bridge: invalid --env {spec!r} (expected VAR=NAME or VAR=NAME:FIELD)", file=sys.stderr)
+            return 2
+        parsed.append(match.groups())
+    secrets = {}
+    for name in dict.fromkeys(name for _, name, _ in parsed):  # fetch each secret once
+        code, secrets[name] = secret_request("secret-get", name, DEFAULT_SECRET_ACCOUNT, socket_path)
+        if code != 0:
+            return code
+    environment = dict(os.environ)
+    for variable, name, field in parsed:
+        value = secrets[name]
+        if field is not None:
+            try:
+                document = json.loads(value)
+            except ValueError:
+                document = None
+            if not isinstance(document, dict) or field not in document:
+                print(f"browser-bridge: secret {name} has no JSON field {field}", file=sys.stderr)
+                return 2
+            value = document[field]
+            if not isinstance(value, str):
+                value = json.dumps(value, separators=(",", ":"))
+        environment[variable] = value
+    try:
+        os.execvpe(command[0], command, environment)
+    except OSError as exc:
+        print(f"browser-bridge: cannot run {command[0]}: {exc.strerror}", file=sys.stderr)
+        return 127
+    return 0  # not reached
 
 
 def install_keyring(directory: Path = DEFAULT_KEYRING_DIR, force: bool = False) -> int:
@@ -577,6 +621,12 @@ def build_parser() -> argparse.ArgumentParser:
         sub.add_argument("account", nargs="?", default=DEFAULT_SECRET_ACCOUNT)
         add_socket(sub)
 
+    run_parser = subcommands.add_parser("run", help="Run a command with secrets as environment variables")
+    run_parser.add_argument("-e", "--env", action="append", default=[], metavar="VAR=NAME[:FIELD]",
+                            help="set VAR to secret NAME, or to FIELD of its JSON value (repeatable)")
+    add_socket(run_parser)
+    run_parser.add_argument("cmd", nargs=argparse.REMAINDER, metavar="-- COMMAND [ARG ...]")
+
     status_parser = subcommands.add_parser("status", help="Compare client and host listener versions (exit 1 if they differ)")
     add_socket(status_parser)
     restart_parser = subcommands.add_parser("restart", help="Restart the macOS launchd listener (no-op elsewhere)")
@@ -625,6 +675,8 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(secret if options.no_newline else secret + "\n")
             sys.stdout.flush()
         return code
+    if options.command == "run":
+        return run_with_secrets(options.env, options.cmd, options.socket)
     if options.command == "status":
         return check_version(options.socket)
     if options.command == "restart":

@@ -340,6 +340,46 @@ class SecretClientTests(HostHarness, unittest.TestCase):
         self.assertEqual(bridge["secret_request"]("secret-get", "foo", "a b", Path("/nonexistent.sock")), (2, None))
 
 
+class RunTests(HostHarness, unittest.TestCase):
+    def run_main(self, args, reply):
+        with tempfile.TemporaryDirectory() as directory:
+            socket_path = Path(directory) / "bridge.sock"
+            received = self.fake_host(socket_path, reply) if reply is not None else (lambda: [])
+            with patch("os.execvpe") as execvpe, patch("sys.stderr", io.StringIO()) as stderr:
+                code = bridge["main"](["run", "--socket", str(socket_path), *args])
+            return code, execvpe, received(), stderr.getvalue()
+
+    def test_exports_fields_and_fetches_each_secret_once(self):
+        reply = b'OK ' + json.dumps(json.dumps({"url": "https://x", "port": 443})).encode() + b"\n"
+        code, execvpe, received, _ = self.run_main(
+            ["-e", "URL=team/app:url", "-e", "PORT=team/app:port", "-e", "RAW=team/app", "--", "tool", "--flag"], reply)
+        self.assertEqual(code, 0)
+        self.assertEqual(received, [{"action": "secret-get", "service": "team/app",
+                                     "account": bridge["DEFAULT_SECRET_ACCOUNT"]}])
+        program, argv, environment = execvpe.call_args.args
+        self.assertEqual((program, argv), ("tool", ["tool", "--flag"]))
+        self.assertEqual((environment["URL"], environment["PORT"]), ("https://x", "443"))
+        self.assertEqual(json.loads(environment["RAW"]), {"url": "https://x", "port": 443})
+
+    def test_missing_field_does_not_exec(self):
+        code, execvpe, _, stderr = self.run_main(["-e", "X=app:nope", "--", "tool"], b'OK "{\\"a\\":\\"b\\"}"\n')
+        self.assertEqual(code, 2)
+        self.assertIn("no JSON field nope", stderr)
+        execvpe.assert_not_called()
+
+    def test_not_found_passes_exit_code(self):
+        code, execvpe, _, _ = self.run_main(["-e", "X=app", "--", "tool"], b"ERR secret not found\n")
+        self.assertEqual(code, bridge["EXIT_NOT_FOUND"])
+        execvpe.assert_not_called()
+
+    def test_invalid_spec_and_missing_command_never_connect(self):
+        for args in (["-e", "1X=app", "--", "tool"], ["-e", "X=app"], ["-e", "X=app", "--"]):
+            with self.subTest(args=args):
+                code, execvpe, _, _ = self.run_main(args, None)
+                self.assertEqual(code, 2)
+                execvpe.assert_not_called()
+
+
 class VersionTests(HostHarness, unittest.TestCase):
     def test_host_reports_its_version(self):
         response, run = self.invoke_host({"action": "version"})

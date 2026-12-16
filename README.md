@@ -16,10 +16,10 @@ Requires mise 2026.11+ and Python 3.10+.
 
 ~~~sh
 mise use -g \
-  --tool-option url=https://raw.githubusercontent.com/sphr2k/lima-bridge/v0.4.2/bin/browser-bridge \
+  --tool-option url=https://raw.githubusercontent.com/sphr2k/lima-bridge/v0.5.0/bin/browser-bridge \
   --tool-option bin=browser-bridge \
-  --tool-option checksum=sha256:2955710be00cb8cace30747d3426379b77db3836fc3e302895fd4ed43567bc03 \
-  http:browser-bridge@0.4.2
+  --tool-option checksum=sha256:8fdc52810b5d24c832ec4a5f4c4993aa7a692ad1a474dfb409b5664ed321d1f5 \
+  http:browser-bridge@0.5.0
 
 mise exec -- browser-bridge --version
 ~~~
@@ -64,7 +64,7 @@ mise bootstrap          # installs the pinned tool, applies the agent and restar
 ### Checking client and server versions
 
 ~~~sh
-browser-bridge status      # in Lima: "client 0.4.2, server 0.4.2"; exit 1 if they differ
+browser-bridge status      # in Lima: "client 0.5.0, server 0.5.0"; exit 1 if they differ
 ~~~
 
 The listener also logs its version at startup. A listener older than 0.4.1 cannot answer; `status` then reports it as outdated.
@@ -201,7 +201,7 @@ On start, `serve` creates the keychain if it does not exist yet. It gets an **em
 
 To use a password instead, create the keychain yourself before the first start (`security create-keychain ~/Library/Keychains/lima.keychain-db`, then `security set-keychain-settings` on it). The listener leaves an existing keychain alone; you then have to unlock it with `security unlock-keychain` after each reboot or logout. While it is locked, lookups fail with `ERR secret lookup failed`.
 
-Items written through the bridge are created with `-T /usr/bin/security`, so reading them does not raise a macOS access dialog in the headless listener.
+Items written through the bridge are created by `/usr/bin/security`, which macOS trusts for its own items, so neither reading nor overwriting them raises an access dialog in the headless listener.
 
 ### 2. Host options
 
@@ -231,7 +231,30 @@ browser-bridge secret delete my-app
 
 `secret set` reads the value from stdin (or prompts on a terminal), so it never appears in a process list. Service names are letters, digits, `.`, `_`, `-`, with `/` between parts (`team/my-app`). Values are UTF-8 without newlines. The host writes through `security -i`, whose command line is limited to 4 KiB, so a value can hold about 3.9 KB (less with long names or keychain paths); larger values fail with `secret too large`. Overwriting an existing secret does not ask for the keychain password. Exit code 3 means "not found".
 
-### 4. keyring backend for the guest
+### 4. Run a command with secrets
+
+`run` sets environment variables from secrets and then replaces itself with the command, like `doppler run` or `op run`. `VAR=NAME` takes the whole value, `VAR=NAME:FIELD` one top-level field of a JSON value (non-string fields as compact JSON). Each secret is fetched once; nothing is written to disk or shows up in the process list.
+
+~~~sh
+browser-bridge run \
+  -e OPENSEARCH_URL=opensearch:url \
+  -e OPENSEARCH_PASSWORD=opensearch:password \
+  -- uvx opensearch-mcp-server-py
+~~~
+
+This keeps MCP client configs declarative, for example in `.mcp.json`:
+
+~~~json
+"opensearch": {
+  "command": "browser-bridge",
+  "args": ["run", "-e", "OPENSEARCH_URL=opensearch:url", "-e", "OPENSEARCH_PASSWORD=opensearch:password",
+           "--", "uvx", "opensearch-mcp-server-py"]
+}
+~~~
+
+A missing secret exits with 3, a missing field with 2; the command is not started in either case.
+
+### 5. keyring backend for the guest
 
 With the Python [`keyring`](https://pypi.org/project/keyring/) package installed in the guest (for example `mise use -g pipx:keyring` or `pipx install keyring`):
 
@@ -255,6 +278,7 @@ browser-bridge code [HOST_PATH] [--socket GUEST_SOCKET]
 browser-bridge secret get [-n] NAME [ACCOUNT] [--socket GUEST_SOCKET]
 browser-bridge secret set NAME [ACCOUNT] [--socket GUEST_SOCKET]    # value from stdin
 browser-bridge secret delete NAME [ACCOUNT] [--socket GUEST_SOCKET]
+browser-bridge run [-e VAR=NAME[:FIELD]]... [--socket GUEST_SOCKET] -- COMMAND [ARG ...]
 browser-bridge keyring install [--dir DIR] [--force]
 browser-bridge status [--socket GUEST_SOCKET]                    # client vs. host version, exit 1 if different
 browser-bridge restart [--label LAUNCHD_LABEL]                   # macOS: restart the launchd listener
