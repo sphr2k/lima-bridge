@@ -16,10 +16,10 @@ create_if_missing = true
 description = "Expose browser-bridge as the global default BROWSER on the Linux guest"
 run = """
 mise use -g \
-  --tool-option url=https://raw.githubusercontent.com/sphr2k/lima-bridge/v0.4.1/bin/browser-bridge \
+  --tool-option url=https://raw.githubusercontent.com/sphr2k/lima-bridge/v0.4.2/bin/browser-bridge \
   --tool-option bin=browser-bridge \
-  --tool-option checksum=sha256:7de7f67e612638822dcfdc30215f438b581d1ed7d01ba9e628c770bf622c3ea6 \
-  http:browser-bridge@0.4.1
+  --tool-option checksum=sha256:2955710be00cb8cace30747d3426379b77db3836fc3e302895fd4ed43567bc03 \
+  http:browser-bridge@0.4.2
 mise set -g BROWSER=browser-bridge
 # Keyring backend for the guest; keeps an existing keyringrc.cfg and never fails the bootstrap.
 mise exec -- browser-bridge keyring install || true

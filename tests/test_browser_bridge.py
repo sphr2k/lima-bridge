@@ -260,7 +260,7 @@ class SecretHostTests(HostHarness, unittest.TestCase):
         first = run.call_args_list[0]
         self.assertEqual(first.args[0], ["/usr/bin/security", "-i"])
         self.assertEqual(first.kwargs["input"],
-                         b'add-generic-password -U -s "lima/foo" -a "jan" -T /usr/bin/security '
+                         b'add-generic-password -U -s "lima/foo" -a "jan" '
                          b'-w "s3\\"cr\\\\et #1" "/tmp/x.keychain-db"\n')
         for call in run.call_args_list:
             self.assertNotIn(value, " ".join(call.args[0]))

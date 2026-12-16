@@ -16,10 +16,10 @@ Requires mise 2026.11+ and Python 3.10+.
 
 ~~~sh
 mise use -g \
-  --tool-option url=https://raw.githubusercontent.com/sphr2k/lima-bridge/v0.4.1/bin/browser-bridge \
+  --tool-option url=https://raw.githubusercontent.com/sphr2k/lima-bridge/v0.4.2/bin/browser-bridge \
   --tool-option bin=browser-bridge \
-  --tool-option checksum=sha256:7de7f67e612638822dcfdc30215f438b581d1ed7d01ba9e628c770bf622c3ea6 \
-  http:browser-bridge@0.4.1
+  --tool-option checksum=sha256:2955710be00cb8cace30747d3426379b77db3836fc3e302895fd4ed43567bc03 \
+  http:browser-bridge@0.4.2
 
 mise exec -- browser-bridge --version
 ~~~
@@ -64,7 +64,7 @@ mise bootstrap          # installs the pinned tool, applies the agent and restar
 ### Checking client and server versions
 
 ~~~sh
-browser-bridge status      # in Lima: "client 0.4.1, server 0.4.1"; exit 1 if they differ
+browser-bridge status      # in Lima: "client 0.4.2, server 0.4.2"; exit 1 if they differ
 ~~~
 
 The listener also logs its version at startup. A listener older than 0.4.1 cannot answer; `status` then reports it as outdated.
@@ -229,7 +229,7 @@ browser-bridge secret get -n my-app jan                    # explicit account, n
 browser-bridge secret delete my-app
 ~~~
 
-`secret set` reads the value from stdin (or prompts on a terminal), so it never appears in a process list. Service names are letters, digits, `.`, `_`, `-`, with `/` between parts (`team/my-app`). Values are UTF-8, at most 8192 bytes, without newlines. Exit code 3 means "not found".
+`secret set` reads the value from stdin (or prompts on a terminal), so it never appears in a process list. Service names are letters, digits, `.`, `_`, `-`, with `/` between parts (`team/my-app`). Values are UTF-8 without newlines. The host writes through `security -i`, whose command line is limited to 4 KiB, so a value can hold about 3.9 KB (less with long names or keychain paths); larger values fail with `secret too large`. Overwriting an existing secret does not ask for the keychain password. Exit code 3 means "not found".
 
 ### 4. keyring backend for the guest
 
