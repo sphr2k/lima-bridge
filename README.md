@@ -16,10 +16,10 @@ Requires mise 2026.11+ and Python 3.10+.
 
 ~~~sh
 mise use -g \
-  --tool-option url=https://raw.githubusercontent.com/sphr2k/lima-bridge/v0.4.0/bin/browser-bridge \
+  --tool-option url=https://raw.githubusercontent.com/sphr2k/lima-bridge/v0.4.1/bin/browser-bridge \
   --tool-option bin=browser-bridge \
-  --tool-option checksum=sha256:823cd4d9935fc7d03427b38625ec5360659403f39663a4e8e2dbe19d788685f9 \
-  http:browser-bridge@0.4.0
+  --tool-option checksum=sha256:7de7f67e612638822dcfdc30215f438b581d1ed7d01ba9e628c770bf622c3ea6 \
+  http:browser-bridge@0.4.1
 
 mise exec -- browser-bridge --version
 ~~~
@@ -49,6 +49,25 @@ mise bootstrap macos launchd-agents status
 ~~~
 
 Mise creates ~/Library/LaunchAgents/dev.mise.browser-bridge.plist. The listener starts at login and restarts when necessary. The socket is ~/.lima/browser-bridge.sock (mode 0600). Install with mise use -g first; launchd should not be started before the tool is present.
+
+### Upgrading
+
+A running listener keeps the old code until it is restarted. After you change the pinned version, run on the Mac:
+
+~~~sh
+mise bootstrap          # installs the pinned tool, applies the agent and restarts it
+# or only: mise install && browser-bridge restart
+~~~
+
+`browser-bridge restart` runs `launchctl kickstart -k gui/$UID/dev.mise.browser-bridge` (override with `--label`); if the agent is not loaded it only tells you how to load it. The `bootstrap` task in [mise.toml](mise.toml) calls it, so `mise bootstrap` always ends with a listener on the pinned version.
+
+### Checking client and server versions
+
+~~~sh
+browser-bridge status      # in Lima: "client 0.4.1, server 0.4.1"; exit 1 if they differ
+~~~
+
+The listener also logs its version at startup. A listener older than 0.4.1 cannot answer; `status` then reports it as outdated.
 
 Secret handling is configured with extra `serve` arguments, see [Secrets](#secrets-in-a-dedicated-macos-keychain).
 
@@ -176,16 +195,11 @@ absolute path on macOS.
 
 The guest can store and read secrets in a **separate keychain file on the macOS host**. The host only ever talks to that file (it passes the path to `/usr/bin/security`), so the guest cannot reach your login keychain.
 
-### 1. Create the keychain (macOS, once)
+### 1. The keychain (created automatically)
 
-~~~sh
-security create-keychain ~/Library/Keychains/lima.keychain-db      # prompts for a password
-security set-keychain-settings ~/Library/Keychains/lima.keychain-db # no auto-lock timeout
-~~~
+On start, `serve` creates the keychain if it does not exist yet. It gets an **empty password** and no auto-lock, and the listener unlocks it at every start, so it keeps working after a reboot. That keychain is protected only by file permissions, which is why it should hold nothing but what the guest may see. The new file is not left in your keychain search list (it is restored right after creation), and the login and system keychains are never created.
 
-`security create-keychain` also adds the new file to your keychain search list. Compare `security list-keychains -d user` before and after, and make sure your login keychain is still listed and still the default (`security default-keychain -d user`).
-
-The keychain must be unlocked for the background listener to use it. It locks again after a reboot or logout; unlock it with `security unlock-keychain ~/Library/Keychains/lima.keychain-db`. While it is locked, lookups fail with `ERR secret lookup failed`.
+To use a password instead, create the keychain yourself before the first start (`security create-keychain ~/Library/Keychains/lima.keychain-db`, then `security set-keychain-settings` on it). The listener leaves an existing keychain alone; you then have to unlock it with `security unlock-keychain` after each reboot or logout. While it is locked, lookups fail with `ERR secret lookup failed`.
 
 Items written through the bridge are created with `-T /usr/bin/security`, so reading them does not raise a macOS access dialog in the headless listener.
 
@@ -242,6 +256,8 @@ browser-bridge secret get [-n] NAME [ACCOUNT] [--socket GUEST_SOCKET]
 browser-bridge secret set NAME [ACCOUNT] [--socket GUEST_SOCKET]    # value from stdin
 browser-bridge secret delete NAME [ACCOUNT] [--socket GUEST_SOCKET]
 browser-bridge keyring install [--dir DIR] [--force]
+browser-bridge status [--socket GUEST_SOCKET]                    # client vs. host version, exit 1 if different
+browser-bridge restart [--label LAUNCHD_LABEL]                   # macOS: restart the launchd listener
 browser-bridge serve [--socket HOST_SOCKET] [--keychain PATH] [--secret-prefix PREFIX]
                      [--read-only-secrets] [--no-secrets]       # macOS only
 browser-bridge URL_OR_HOST_PATH              # BROWSER / xdg-open compatible
