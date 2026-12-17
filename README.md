@@ -16,10 +16,10 @@ Requires mise 2026.11+ and Python 3.10+.
 
 ~~~sh
 mise use -g \
-  --tool-option url=https://raw.githubusercontent.com/sphr2k/lima-bridge/v0.6.0/bin/browser-bridge \
+  --tool-option url=https://raw.githubusercontent.com/sphr2k/lima-bridge/v0.6.1/bin/browser-bridge \
   --tool-option bin=browser-bridge \
-  --tool-option checksum=sha256:39dbd8acb2c960ced357b5b5f54ee54bd36f6fdbe4eedf86f722b4ceda8cd480 \
-  http:browser-bridge@0.6.0
+  --tool-option checksum=sha256:f9a25f78683750a645a5b82919d7d64b102d9578a0ff4e51dc0073f0f739f6e6 \
+  http:browser-bridge@0.6.1
 
 mise exec -- browser-bridge --version
 ~~~
@@ -64,7 +64,7 @@ mise bootstrap          # installs the pinned tool, applies the agent and restar
 ### Checking client and server versions
 
 ~~~sh
-browser-bridge status      # in Lima: "client 0.6.0, server 0.6.0"; exit 1 if they differ
+browser-bridge status      # in Lima: "client 0.6.1, server 0.6.1"; exit 1 if they differ
 ~~~
 
 The listener also logs its version at startup. A listener older than 0.4.1 cannot answer; `status` then reports it as outdated.
