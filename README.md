@@ -146,7 +146,7 @@ xdg-open https://github.com/login/device
 
 Put ~/.local/bin on PATH persistently in your Linux shell profile. The wrapper requires the mise executable on PATH, which is normally already true in a mise-managed shell.
 
-**No guest daemon, systemd unit, launchd configuration, or socket server is necessary on Linux.** The CLI connects to ~/.lima-browser-bridge.sock, which is provided by Lima's reverse forwarding. Use browser-bridge open https://example.org --socket /custom/path if you configure a different guest socket.
+**No guest daemon, systemd unit, launchd configuration, or socket server is necessary on Linux.** The CLI connects to ~/.lima-browser-bridge.sock, which is provided by Lima's reverse forwarding. Use browser-bridge open https://example.org --socket /custom/path if you configure a different guest socket. On macOS the CLI connects to the local listener at ~/.lima/browser-bridge.sock by default, so clients running on the host work without a Lima socket.
 
 ## Browser and Finder
 

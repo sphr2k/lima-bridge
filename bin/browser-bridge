@@ -26,6 +26,8 @@ SECRET_TIMEOUT = 30
 SECURITY_LINE_LIMIT = 4095
 DEFAULT_HOST_SOCKET = Path.home() / ".lima" / "browser-bridge.sock"
 DEFAULT_GUEST_SOCKET = Path.home() / ".lima-browser-bridge.sock"
+# Clients on macOS talk to the local listener; clients in the Lima guest use the forwarded socket.
+DEFAULT_CLIENT_SOCKET = DEFAULT_HOST_SOCKET if sys.platform == "darwin" else DEFAULT_GUEST_SOCKET
 DEFAULT_KEYCHAIN = Path.home() / "Library" / "Keychains" / "lima.keychain-db"
 DEFAULT_SECRET_ACCOUNT = "lima"
 DEFAULT_KEYRING_DIR = Path.home() / ".local" / "share" / "browser-bridge"
@@ -196,7 +198,7 @@ def exchange(payload: dict, socket_path: Path, timeout: float = 8, limit: int = 
         return None
 
 
-def send_request(action: str, target: str, socket_path: Path = DEFAULT_GUEST_SOCKET) -> int:
+def send_request(action: str, target: str, socket_path: Path = DEFAULT_CLIENT_SOCKET) -> int:
     target = normalize_target(target)
     if not valid_target(action, target):
         expected = "an HTTP(S) URL or absolute file path" if action == "open" else "an absolute file path"
@@ -212,7 +214,7 @@ def send_request(action: str, target: str, socket_path: Path = DEFAULT_GUEST_SOC
     return 1
 
 
-def secret_request(action: str, service: str, account: str, socket_path: Path = DEFAULT_GUEST_SOCKET,
+def secret_request(action: str, service: str, account: str, socket_path: Path = DEFAULT_CLIENT_SOCKET,
                    value: str | None = None) -> tuple[int, str | None]:
     """Return (exit code, secret value). The value is only set for a successful secret-get."""
     if not valid_secret_service(service):
@@ -269,7 +271,7 @@ def resolve_pointer(document: object, pointer: str) -> tuple[bool, object]:
     return True, document
 
 
-def run_with_secrets(specs: list[str], command: list[str], socket_path: Path = DEFAULT_GUEST_SOCKET) -> int:
+def run_with_secrets(specs: list[str], command: list[str], socket_path: Path = DEFAULT_CLIENT_SOCKET) -> int:
     """Export secrets (or a value inside their JSON, by JSON Pointer) as environment variables, then exec command."""
     if command[:1] == ["--"]:
         command = command[1:]
@@ -438,7 +440,7 @@ def ensure_keychain(config: SecretConfig) -> None:
         print(f"browser-bridge: warning: could not unlock new keychain {path}", flush=True)
 
 
-def check_version(socket_path: Path = DEFAULT_GUEST_SOCKET) -> int:
+def check_version(socket_path: Path = DEFAULT_CLIENT_SOCKET) -> int:
     """Compare this client with the host listener. Exit 0 only when both run the same version."""
     reply = exchange({"action": "version"}, socket_path)
     if reply is None:
@@ -613,7 +615,7 @@ def build_parser() -> argparse.ArgumentParser:
     subcommands = parser.add_subparsers(dest="command")
 
     def add_socket(sub: argparse.ArgumentParser) -> None:
-        sub.add_argument("--socket", type=Path, default=DEFAULT_GUEST_SOCKET)
+        sub.add_argument("--socket", type=Path, default=DEFAULT_CLIENT_SOCKET)
 
     open_parser = subcommands.add_parser("open", help="Open URL or host-visible file/directory (default: current directory)")
     open_parser.add_argument("target", nargs="?", default=".")
