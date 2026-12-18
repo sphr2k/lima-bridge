@@ -18,7 +18,7 @@ import subprocess
 import sys
 from urllib.parse import unquote, urlsplit
 
-VERSION = "0.6.1"
+VERSION = "0.6.2"
 MAX_MESSAGE_BYTES = 65536
 MAX_SECRET_BYTES = 8192
 SECRET_TIMEOUT = 30
