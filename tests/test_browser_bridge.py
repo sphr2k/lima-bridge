@@ -489,7 +489,7 @@ class EnsureKeychainTests(unittest.TestCase):
                 calls.append((path, password))
                 return 0
             with patch("subprocess.run", return_value=result(stdout=b"secret-password\n")) as run, \
-                    patch.dict(bridge, {"unlock_keychain": fake_unlock}), redirect_stdout(io.StringIO()):
+                    patch.dict(bridge["ensure_keychain"].__globals__, {"unlock_keychain": fake_unlock}), redirect_stdout(io.StringIO()):
                 bridge["ensure_keychain"](SecretConfig(keychain, "", False))
             self.assertEqual(calls, [(keychain, b"secret-password")])
             self.assertEqual(run.call_count, 1)
@@ -509,7 +509,7 @@ class EnsureKeychainTests(unittest.TestCase):
             keychain.touch()
             unlock = Mock()
             with patch("subprocess.run", return_value=result(returncode=44)), \
-                    patch.dict(bridge, {"unlock_keychain": unlock}):
+                    patch.dict(bridge["ensure_keychain"].__globals__, {"unlock_keychain": unlock}):
                 with self.assertRaises(RuntimeError):
                     bridge["ensure_keychain"](SecretConfig(keychain, "", False))
             unlock.assert_not_called()
@@ -519,7 +519,7 @@ class EnsureKeychainTests(unittest.TestCase):
             keychain = Path(directory) / "lima.keychain-db"
             keychain.touch()
             with patch("subprocess.run", return_value=result(stdout=b"secret-password\n")), \
-                    patch.dict(bridge, {"unlock_keychain": lambda path, password: -25293}):
+                    patch.dict(bridge["ensure_keychain"].__globals__, {"unlock_keychain": lambda path, password: -25293}):
                 with self.assertRaisesRegex(RuntimeError, "OSStatus -25293"):
                     bridge["ensure_keychain"](SecretConfig(keychain, "", False))
 
