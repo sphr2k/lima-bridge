@@ -201,12 +201,12 @@ class SocketTests(HostHarness, unittest.TestCase):
 
     def test_code_defaults_to_current_directory(self):
         with patch.dict(bridge["main"].__globals__, {"send_request": lambda *args: args}):
-            self.assertEqual(bridge["main"](["code"]), ("code", ".", bridge["DEFAULT_GUEST_SOCKET"]))
+            self.assertEqual(bridge["main"](["code"]), ("code", ".", bridge["DEFAULT_CLIENT_SOCKET"]))
 
     def test_open_defaults_to_current_directory(self):
         with patch.dict(bridge["main"].__globals__, {"send_request": lambda *args: args}):
-            self.assertEqual(bridge["main"](["open"]), ("open", ".", bridge["DEFAULT_GUEST_SOCKET"]))
-            self.assertEqual(bridge["main"](["open", "src"]), ("open", "src", bridge["DEFAULT_GUEST_SOCKET"]))
+            self.assertEqual(bridge["main"](["open"]), ("open", ".", bridge["DEFAULT_CLIENT_SOCKET"]))
+            self.assertEqual(bridge["main"](["open", "src"]), ("open", "src", bridge["DEFAULT_CLIENT_SOCKET"]))
 
     def test_invalid_action_never_executes(self):
         response, run = self.invoke_host({"action": "shell", "target": "https://example.org"})
