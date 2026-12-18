@@ -39,6 +39,11 @@ LAUNCHCTL = "/bin/launchctl"
 LAUNCHD_LABEL = "dev.mise.browser-bridge"
 LAUNCHD_NOT_FOUND = 113
 KEYCHAIN_TIMEOUT = 15
+LOGIN_KEYCHAIN = Path.home() / "Library" / "Keychains" / "login.keychain-db"
+KEYCHAIN_PASSWORD_SERVICE = os.environ.get(
+    "BROWSER_BRIDGE_KEYCHAIN_PASSWORD_SERVICE", "lima-bridge/keychain-password")
+KEYCHAIN_PASSWORD_ACCOUNT = (os.environ.get("BROWSER_BRIDGE_KEYCHAIN_PASSWORD_ACCOUNT")
+                             or os.environ.get("USER") or getpass.getuser())
 PROTECTED_KEYCHAINS = {"login.keychain", "login.keychain-db", "system.keychain", "system.keychain-db"}
 SECRET_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-z0-9._-]*)*")
 SECRET_ACCOUNT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._@+-]{0,127}")
@@ -405,42 +410,87 @@ def _security(*args: str) -> subprocess.CompletedProcess | None:
         return None
 
 
-def _user_keychains() -> list[str] | None:
-    result = _security("list-keychains", "-d", "user")
-    if result is None or result.returncode != 0:
-        return None
-    paths = [line.strip().strip('"') for line in result.stdout.decode("utf-8", "replace").splitlines()]
-    return [path for path in paths if path]
+def read_login_keychain_password() -> bytes:
+    """Read the dedicated keychain password from the unlocked login keychain."""
+    argv = [
+        SECURITY, "find-generic-password", "-s", KEYCHAIN_PASSWORD_SERVICE,
+        "-a", KEYCHAIN_PASSWORD_ACCOUNT, "-w", str(LOGIN_KEYCHAIN),
+    ]
+    try:
+        result = subprocess.run(argv, timeout=KEYCHAIN_TIMEOUT, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("could not read the keychain password from the login keychain") from exc
+    if result.returncode == 44:  # errSecItemNotFound
+        raise RuntimeError(
+            f"unlock item {KEYCHAIN_PASSWORD_SERVICE!r} for account "
+            f"{KEYCHAIN_PASSWORD_ACCOUNT!r} is missing from {LOGIN_KEYCHAIN}")
+    if result.returncode != 0:
+        raise RuntimeError(
+            "could not read the keychain password from the login keychain "
+            "(it may be locked or access may be denied)")
+    password = result.stdout
+    if password.endswith(b"\n"):
+        password = password[:-1]
+    if (not password or len(password) > MAX_SECRET_BYTES
+            or any(char in password for char in (b"\x00", b"\n", b"\r"))):
+        raise RuntimeError("the login-keychain unlock item has an invalid password value")
+    return password
+
+
+def unlock_keychain(path: Path, password: bytes) -> int:
+    """Unlock a file-based macOS keychain without exposing its password in argv."""
+    import ctypes
+
+    security = ctypes.CDLL(
+        "/System/Library/Frameworks/Security.framework/Security")
+    core_foundation = ctypes.CDLL(
+        "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+
+    keychain = ctypes.c_void_p()
+    open_keychain = security.SecKeychainOpen
+    open_keychain.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+    open_keychain.restype = ctypes.c_int32
+    status = int(open_keychain(os.fsencode(path), ctypes.byref(keychain)))
+    if status != 0:
+        return status
+
+    unlock = security.SecKeychainUnlock
+    unlock.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_ubyte]
+    unlock.restype = ctypes.c_int32
+    release = core_foundation.CFRelease
+    release.argtypes = [ctypes.c_void_p]
+    release.restype = None
+
+    password_buffer = ctypes.create_string_buffer(password)
+    try:
+        password_pointer = ctypes.cast(password_buffer, ctypes.c_void_p)
+        return int(unlock(keychain, len(password), password_pointer, True))
+    finally:
+        ctypes.memset(ctypes.addressof(password_buffer), 0, ctypes.sizeof(password_buffer))
+        release(keychain)
 
 
 def ensure_keychain(config: SecretConfig) -> None:
-    """Create the dedicated keychain on first start and unlock it. Never fatal.
+    """Unlock an existing password-protected keychain using login-keychain credentials.
 
-    A keychain created here has an empty password and no auto-lock, so the headless listener can
-    always use it; it is protected by file permissions only and is meant for the guest's secrets.
-    The user's keychain search list is restored because create-keychain would add the new file.
-    A keychain that already exists keeps its own password: the empty-password unlock then just fails.
+    Keychains and their unlock credential must be provisioned explicitly. The
+    listener never creates an unprotected keychain and never falls back to an
+    empty password.
     """
-    path = str(config.keychain)
-    created = False
-    if not config.keychain.exists():
-        if os.path.basename(os.path.realpath(path)).lower() in PROTECTED_KEYCHAINS:
-            print(f"browser-bridge: warning: {path} does not exist and will not be created", flush=True)
-            return
-        config.keychain.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        searched = _user_keychains()
-        result = _security("create-keychain", "-p", "", path)
-        if result is None or result.returncode != 0 or not config.keychain.exists():
-            print(f"browser-bridge: warning: could not create keychain {path}", flush=True)
-            return
-        created = True
-        _security("set-keychain-settings", path)
-        if searched:
-            _security("list-keychains", "-d", "user", "-s", *searched)
-        print(f"browser-bridge: created keychain {path}", flush=True)
-    result = _security("unlock-keychain", "-p", "", path)
-    if created and (result is None or result.returncode != 0):
-        print(f"browser-bridge: warning: could not unlock new keychain {path}", flush=True)
+    if not config.keychain.is_file():
+        raise RuntimeError(
+            f"keychain {config.keychain} does not exist; create it with a non-empty password first")
+    try:
+        password = read_login_keychain_password()
+    except RuntimeError as exc:
+        raise RuntimeError(f"cannot unlock {config.keychain}: {exc}") from exc
+    try:
+        status = unlock_keychain(config.keychain, password)
+    except (OSError, AttributeError) as exc:
+        raise RuntimeError(f"native keychain unlock failed for {config.keychain}: {exc}") from exc
+    if status != 0:
+        raise RuntimeError(f"could not unlock keychain {config.keychain} (OSStatus {status})")
 
 
 def check_version(socket_path: Path = DEFAULT_CLIENT_SOCKET) -> int:
@@ -553,6 +603,12 @@ def handle_connection(conn: socket.socket, secrets: SecretConfig | None = None) 
 
 
 def serve(socket_path: Path = DEFAULT_HOST_SOCKET, secrets: SecretConfig | None = None) -> None:
+    keychain_error = None
+    if secrets is not None:
+        try:
+            ensure_keychain(secrets)
+        except RuntimeError as exc:
+            keychain_error = exc
     socket_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if socket_path.exists() or socket_path.is_symlink():
         metadata = socket_path.lstat()
@@ -586,6 +642,8 @@ def serve(socket_path: Path = DEFAULT_HOST_SOCKET, secrets: SecretConfig | None 
     print(f"browser-bridge {VERSION}: listening on {socket_path}", flush=True)
     if secrets is None:
         print("browser-bridge: secrets disabled", flush=True)
+    elif keychain_error is not None:
+        print(f"browser-bridge: secrets unavailable; keychain remains locked: {keychain_error}", flush=True)
     else:
         mode = "read-only" if secrets.read_only else "read-write"
         print(f"browser-bridge: secrets {mode} in {secrets.keychain} (prefix {secrets.prefix!r})", flush=True)

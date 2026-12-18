@@ -11,7 +11,7 @@ import sys
 import threading
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 bridge = runpy.run_path(str(Path(__file__).resolve().parents[1] / "bin" / "browser-bridge"))
 SecretConfig = bridge["SecretConfig"]
@@ -201,12 +201,12 @@ class SocketTests(HostHarness, unittest.TestCase):
 
     def test_code_defaults_to_current_directory(self):
         with patch.dict(bridge["main"].__globals__, {"send_request": lambda *args: args}):
-            self.assertEqual(bridge["main"](["code"]), ("code", ".", bridge["DEFAULT_GUEST_SOCKET"]))
+            self.assertEqual(bridge["main"](["code"]), ("code", ".", bridge["DEFAULT_CLIENT_SOCKET"]))
 
     def test_open_defaults_to_current_directory(self):
         with patch.dict(bridge["main"].__globals__, {"send_request": lambda *args: args}):
-            self.assertEqual(bridge["main"](["open"]), ("open", ".", bridge["DEFAULT_GUEST_SOCKET"]))
-            self.assertEqual(bridge["main"](["open", "src"]), ("open", "src", bridge["DEFAULT_GUEST_SOCKET"]))
+            self.assertEqual(bridge["main"](["open"]), ("open", ".", bridge["DEFAULT_CLIENT_SOCKET"]))
+            self.assertEqual(bridge["main"](["open", "src"]), ("open", "src", bridge["DEFAULT_CLIENT_SOCKET"]))
 
     def test_invalid_action_never_executes(self):
         response, run = self.invoke_host({"action": "shell", "target": "https://example.org"})
@@ -451,48 +451,86 @@ class VersionTests(HostHarness, unittest.TestCase):
 
 
 class EnsureKeychainTests(unittest.TestCase):
-    def run_ensure(self, keychain, results):
-        with patch("subprocess.run", side_effect=results) as run, redirect_stdout(io.StringIO()):
-            bridge["ensure_keychain"](SecretConfig(keychain, "", False))
-        return [call.args[0][1:] for call in run.call_args_list]
+    def test_reads_password_from_login_keychain_without_putting_it_in_argv(self):
+        with patch("subprocess.run", return_value=result(stdout=b"secret-password\n")) as run:
+            self.assertEqual(bridge["read_login_keychain_password"](), b"secret-password")
+        argv = run.call_args.args[0]
+        self.assertEqual(argv, [
+            bridge["SECURITY"], "find-generic-password",
+            "-s", "lima-bridge/keychain-password",
+            "-a", bridge["KEYCHAIN_PASSWORD_ACCOUNT"],
+            "-w", str(bridge["LOGIN_KEYCHAIN"]),
+        ])
+        self.assertNotIn(b"secret-password", repr(argv).encode())
+        self.assertEqual(run.call_args.kwargs["timeout"], bridge["KEYCHAIN_TIMEOUT"])
 
-    def test_creates_missing_keychain_and_restores_search_list(self):
-        with tempfile.TemporaryDirectory() as directory:
-            keychain = Path(directory) / "lima.keychain-db"
+    def test_missing_login_keychain_item_is_fatal(self):
+        with patch("subprocess.run", return_value=result(returncode=44)):
+            with self.assertRaisesRegex(RuntimeError, "is missing"):
+                bridge["read_login_keychain_password"]()
 
-            def fake(argv, **kwargs):
-                self.assertEqual(argv[0], "/usr/bin/security")
-                if argv[1] == "create-keychain":
-                    keychain.touch()
-                if argv[1] == "list-keychains" and "-s" not in argv:
-                    return result(stdout=b'    "/Users/me/Library/Keychains/login.keychain-db"\n')
-                return result()
+    def test_locked_login_keychain_is_fatal(self):
+        with patch("subprocess.run", return_value=result(returncode=36)):
+            with self.assertRaisesRegex(RuntimeError, "may be locked"):
+                bridge["read_login_keychain_password"]()
 
-            calls = self.run_ensure(keychain, fake)
-            self.assertEqual(calls, [
-                ["list-keychains", "-d", "user"],
-                ["create-keychain", "-p", "", str(keychain)],
-                ["set-keychain-settings", str(keychain)],
-                ["list-keychains", "-d", "user", "-s", "/Users/me/Library/Keychains/login.keychain-db"],
-                ["unlock-keychain", "-p", "", str(keychain)],
-            ])
+    def test_invalid_password_values_are_rejected(self):
+        for value in (b"\n", b"pass\n\n", b"pass\x00word"):
+            with self.subTest(value=value), patch("subprocess.run", return_value=result(stdout=value)):
+                with self.assertRaisesRegex(RuntimeError, "invalid password value"):
+                    bridge["read_login_keychain_password"]()
 
-    def test_existing_keychain_is_only_unlocked(self):
+    def test_existing_keychain_uses_login_password(self):
         with tempfile.TemporaryDirectory() as directory:
             keychain = Path(directory) / "lima.keychain-db"
             keychain.touch()
-            self.assertEqual(self.run_ensure(keychain, [result()]), [["unlock-keychain", "-p", "", str(keychain)]])
+            calls = []
+            def fake_unlock(path, password):
+                calls.append((path, password))
+                return 0
+            with patch("subprocess.run", return_value=result(stdout=b"secret-password\n")) as run, \
+                    patch.dict(bridge["ensure_keychain"].__globals__, {"unlock_keychain": fake_unlock}), redirect_stdout(io.StringIO()):
+                bridge["ensure_keychain"](SecretConfig(keychain, "", False))
+            self.assertEqual(calls, [(keychain, b"secret-password")])
+            self.assertEqual(run.call_count, 1)
 
-    def test_protected_keychain_is_never_created(self):
-        with tempfile.TemporaryDirectory() as directory:
-            self.assertEqual(self.run_ensure(Path(directory) / "login.keychain-db", []), [])
-
-    def test_failure_is_not_fatal(self):
+    def test_missing_keychain_is_not_created(self):
         with tempfile.TemporaryDirectory() as directory:
             keychain = Path(directory) / "lima.keychain-db"
-            calls = self.run_ensure(keychain, [result(), result(returncode=1)])
-            self.assertEqual([call[0] for call in calls], ["list-keychains", "create-keychain"])
+            with patch("subprocess.run") as run:
+                with self.assertRaisesRegex(RuntimeError, "does not exist"):
+                    bridge["ensure_keychain"](SecretConfig(keychain, "", False))
+            run.assert_not_called()
             self.assertFalse(keychain.exists())
+
+    def test_missing_unlock_item_never_falls_back_to_empty_password(self):
+        with tempfile.TemporaryDirectory() as directory:
+            keychain = Path(directory) / "lima.keychain-db"
+            keychain.touch()
+            unlock = Mock()
+            with patch("subprocess.run", return_value=result(returncode=44)), \
+                    patch.dict(bridge["ensure_keychain"].__globals__, {"unlock_keychain": unlock}):
+                with self.assertRaises(RuntimeError):
+                    bridge["ensure_keychain"](SecretConfig(keychain, "", False))
+            unlock.assert_not_called()
+
+    def test_unlock_failure_is_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            keychain = Path(directory) / "lima.keychain-db"
+            keychain.touch()
+            with patch("subprocess.run", return_value=result(stdout=b"secret-password\n")), \
+                    patch.dict(bridge["ensure_keychain"].__globals__, {"unlock_keychain": lambda path, password: -25293}):
+                with self.assertRaisesRegex(RuntimeError, "OSStatus -25293"):
+                    bridge["ensure_keychain"](SecretConfig(keychain, "", False))
+
+
+class NativeKeychainAPITests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "requires the macOS Security.framework")
+    def test_file_keychain_api_is_available(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = Path(directory) / "does-not-exist.keychain-db"
+            status = bridge["unlock_keychain"](missing, b"not-a-real-password")
+            self.assertNotEqual(status, 0)
 
 
 class RestartTests(unittest.TestCase):

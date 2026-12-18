@@ -221,11 +221,30 @@ absolute path on macOS.
 
 The guest can store and read secrets in a **separate keychain file on the macOS host**. The host only ever talks to that file (it passes the path to `/usr/bin/security`), so the guest cannot reach your login keychain.
 
-### 1. The keychain (created automatically)
+### 1. Provision the keychain and unlock credential
 
-On start, `serve` creates the keychain if it does not exist yet. It gets an **empty password** and no auto-lock, and the listener unlocks it at every start, so it keeps working after a reboot. That keychain is protected only by file permissions, which is why it should hold nothing but what the guest may see. The new file is not left in your keychain search list (it is restored right after creation), and the login and system keychains are never created.
+The listener requires an existing **password-protected** keychain. It never creates a keychain, never uses an empty password, and never falls back to an unprotected setup. Create the dedicated keychain once on the macOS host (or convert an existing keychain created by an older version):
 
-To use a password instead, create the keychain yourself before the first start (`security create-keychain ~/Library/Keychains/lima.keychain-db`, then `security set-keychain-settings` on it). The listener leaves an existing keychain alone; you then have to unlock it with `security unlock-keychain` after each reboot or logout. While it is locked, lookups fail with `ERR secret lookup failed`.
+```sh
+KC="$HOME/Library/Keychains/lima.keychain-db"
+security create-keychain "$KC"       # for a new keychain; prompts for a password
+# For an existing empty-password keychain instead, run:
+# security set-keychain-password "$KC" # prompts for the old and new passwords
+```
+
+Store that same password as a generic-password item in the unlocked login keychain. Put `-w` **at the end** so the command prompts for the value; do not supply the password as an argument:
+
+```sh
+security add-generic-password -U \
+  -a "$USER" \
+  -s "lima-bridge/keychain-password" \
+  "$HOME/Library/Keychains/login.keychain-db" \
+  -w
+```
+
+The item defaults are **service** `lima-bridge/keychain-password` and **account** `$USER`. The item must be readable by `/usr/bin/security` (which creates its own items as a trusted client). The LaunchAgent reads the item at startup and calls the macOS Security.framework directly to unlock the dedicated keychain. The password is not passed in process arguments, written to disk, or logged.
+
+If the login keychain is locked, the item is missing or inaccessible, the password is wrong, or the dedicated keychain does not exist, the bridge logs a warning and leaves secret access unavailable. Browser and Finder requests continue to work. After correcting the keychain or credential item, restart the listener with `browser-bridge restart`.
 
 Items written through the bridge are created by `/usr/bin/security`, which macOS trusts for its own items, so neither reading nor overwriting them raises an access dialog in the headless listener.
 
@@ -239,6 +258,8 @@ Items written through the bridge are created by `/usr/bin/security`, which macOS
 | `--secret-prefix PREFIX` | `BROWSER_BRIDGE_SECRET_PREFIX` | Prepended to every service name on the host, default empty |
 | `--read-only-secrets` | | Refuse `secret set` and `secret delete` |
 | `--no-secrets` | | Disable all secret actions |
+
+For password-protected keychains, the unlock item is read from the login keychain. Override the defaults with `BROWSER_BRIDGE_KEYCHAIN_PASSWORD_SERVICE` and `BROWSER_BRIDGE_KEYCHAIN_PASSWORD_ACCOUNT` in the LaunchAgent environment.
 
 The prefix confines the guest to a namespace: with `--secret-prefix lima/`, `browser-bridge secret get app` reads the keychain item with service `lima/app`. Pointing `--keychain` at `login.keychain-db` or `System.keychain` is refused unless a prefix is set.
 
