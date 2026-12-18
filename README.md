@@ -99,7 +99,9 @@ This reads the optional [mise.lima.toml](mise.lima.toml) module and performs all
 - Installs and pins browser-bridge globally via mise use -g, including its SHA-256 checksum.
 - Sets the global mise environment variable BROWSER=browser-bridge.
 - Deploys an executable ~/.local/bin/xdg-open wrapper through mise dotfiles that calls mise exec -- browser-bridge.
-- Preserves an existing ~/.local/bin/xdg-open instead of replacing it (create_if_missing = true).
+- Deploys the same wrapper as ~/.local/bin/open for non-fish callers (bash, zsh, scripts).
+- Deploys ~/.config/fish/conf.d/lima-bridge.fish, which claims fish's built-in `open` function for browser-bridge (see "fish: claiming open and ofd" below).
+- All three dotfile entries set create_if_missing = true, following the existing xdg-open pattern. Note that current mise versions deploy inline dotfile content over pre-existing files at the target path regardless, so inspect those three paths before re-running the bootstrap on a machine where you customized them.
 - Installs the optional keyring backend (`browser-bridge keyring install`, see below). It never overwrites an existing keyring config.
 
 It intentionally **does not start a Linux service**. Lima supplies the guest socket, and the macOS launchd service handles each request.
@@ -146,6 +148,30 @@ xdg-open https://github.com/login/device
 
 Put ~/.local/bin on PATH persistently in your Linux shell profile. The wrapper requires the mise executable on PATH, which is normally already true in a mise-managed shell.
 
+### fish: claiming `open` and `ofd`
+
+fish ships a built-in `open` function that calls `xdg-open`, and it shadows any `open` executable on PATH. A PATH wrapper alone therefore never claims `open` in interactive fish. The bootstrap instead deploys a function definition to `~/.config/fish/conf.d/lima-bridge.fish`, which fish sources automatically at startup and which takes precedence over the built-in:
+
+~~~fish
+function open --description 'Open URL or path on the macOS host (lima-bridge)' --wraps=browser-bridge
+    if test (count $argv) -eq 0
+        browser-bridge open
+    else
+        for arg in $argv
+            browser-bridge open $arg
+        end
+    end
+end
+~~~
+
+To install it manually, write that snippet to the path above. Note the deliberate differences from fish's built-in `open`:
+
+- `open` without arguments opens the current directory on the host instead of reporting an error.
+- Multiple targets are opened one by one, like the built-in.
+- macOS `open` flags such as `-a App` are not supported; `browser-bridge open` takes a single URL or path per call.
+
+An existing `ofd` convenience alias (`alias ofd='open $PWD'`, carried over from a macOS fish config) needs no change: fish resolves `open` at call time, so `ofd` picks up the claimed function automatically. Do not redefine `ofd` in the snippet — `conf.d` is sourced before `~/.config/fish/config.fish.d/*.fish`, so a personal alias there would win anyway. Remove the snippet file to hand `open` back to fish.
+
 **No guest daemon, systemd unit, launchd configuration, or socket server is necessary on Linux.** The CLI connects to ~/.lima-browser-bridge.sock, which is provided by Lima's reverse forwarding. Use browser-bridge open https://example.org --socket /custom/path if you configure a different guest socket. On macOS the CLI connects to the local listener at ~/.lima/browser-bridge.sock by default, so clients running on the host work without a Lima socket.
 
 ## Browser and Finder
@@ -160,7 +186,7 @@ browser-bridge open file:///Users/you/projects
 xdg-open /Users/you/projects
 ~~~
 
-File paths are interpreted on the **macOS host**, not on Linux. Relative paths (and `open` without an argument) are resolved to absolute paths in Lima first, exactly like for `code`, so they must be accessible under the same absolute path on macOS. A Linux-only path (for example /home/user/repo) cannot be opened in Finder. open launches files in their default macOS app (directories in Finder); reveal selects them in Finder.
+File paths are interpreted on the **macOS host**, not on Linux. Relative paths (and `open` without an argument) are resolved to absolute paths in Lima first, exactly like for `code`, so they must be accessible under the same absolute path on macOS. Symlinks are resolved on the client before sending, for every action (`open`, `reveal`, `code`, and thus a fish `ofd` alias on top of `open`): a guest symlink such as `~/projects -> /Users/you/projects` into the Lima mount is sent as its real host-visible path, so `browser-bridge open ~/projects` works from anywhere. A Linux-only path (for example /home/user/repo, or a guest home directory that is not itself a symlink into the mount) still cannot be opened in Finder. open launches files in their default macOS app (directories in Finder); reveal selects them in Finder.
 
 ## VS Code on the macOS host
 

@@ -147,7 +147,10 @@ def valid_target(action: str, target: str) -> bool:
 def normalize_target(target: str) -> str:
     if target.startswith(("http://", "https://", "file:")) or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", target):
         return target
-    return os.path.abspath(os.path.expanduser(target))
+    # Resolve symlinks on the client: in a Lima guest, ~/projects -> /Users/...
+    # only exists as a symlink there, so ~/projects must be sent as its real
+    # host-visible path. Relative targets already resolved via getcwd().
+    return os.path.realpath(os.path.expanduser(target))
 
 
 def valid_secret_service(value: object) -> bool:

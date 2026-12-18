@@ -42,6 +42,10 @@ jobs:
           export MISE_STATE_DIR="$tmp/state"
           mise -E lima bootstrap --only dotfiles,tools,task --yes
           test -x "$HOME/.local/bin/xdg-open"
+          test -x "$HOME/.local/bin/open"
+          grep -q 'browser-bridge open' "$HOME/.local/bin/open"
+          test -f "$HOME/.config/fish/conf.d/lima-bridge.fish"
+          grep -q '^function open ' "$HOME/.config/fish/conf.d/lima-bridge.fish"
           grep -q 'BROWSER = "browser-bridge"' "$MISE_GLOBAL_CONFIG_FILE"
           grep -q 'http:browser-bridge' "$MISE_GLOBAL_CONFIG_FILE"
           test -f "$HOME/.local/share/browser-bridge/browser_bridge_keyring.py"

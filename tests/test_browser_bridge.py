@@ -60,6 +60,17 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(bridge["normalize_target"]("https://example.org"), "https://example.org")
         self.assertEqual(bridge["path_from_target"]("file:///Users/a/hello%20world"), "/Users/a/hello world")
 
+    def test_symlink_path_normalization(self):
+        # A Lima guest symlinks e.g. ~/projects into the shared host mount;
+        # the client must send the resolved host-visible path for every action.
+        with tempfile.TemporaryDirectory() as directory:
+            real = Path(directory) / "real"
+            real.mkdir()
+            link = Path(directory) / "link"
+            link.symlink_to(real, target_is_directory=True)
+            self.assertEqual(bridge["normalize_target"](str(link)), os.path.realpath(real))
+            self.assertEqual(bridge["normalize_target"](str(link / "child")), os.path.realpath(real / "child"))
+
     def test_no_client_connection(self):
         with tempfile.TemporaryDirectory() as directory:
             missing = Path(directory) / "missing.sock"
